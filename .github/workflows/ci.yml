@@ -1,0 +1,19 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax
+        run: for f in install.sh build-distro.sh config/wazuh/enroll-agent.sh hooks-live/*.chroot tests/*.sh; do bash -n "$f"; done
+      - name: ShellCheck
+        run: shellcheck -S warning install.sh build-distro.sh config/wazuh/enroll-agent.sh hooks-live/*.chroot tests/*.sh
+      - name: TUI-Regressionstest
+        run: bash tests/tui-test.sh
+      - name: Argument-Test
+        run: bash tests/args-test.sh

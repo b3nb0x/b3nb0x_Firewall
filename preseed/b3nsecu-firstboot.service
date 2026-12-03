@@ -1,0 +1,15 @@
+[Unit]
+Description=b3nsecu Stack-Installation beim ersten Boot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/b3nsecu/installed
+
+[Service]
+Type=oneshot
+# Log enthaelt Installer-Ausgaben - nur root
+UMask=0077
+TimeoutStartSec=infinity
+ExecStart=/bin/sh -c '/opt/b3nsecu/install.sh --profile=full >>/var/log/b3nsecu-install.log 2>&1 && mkdir -p /var/lib/b3nsecu && touch /var/lib/b3nsecu/installed'
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 #===============================================================================
 # b3nsecu Distro-Builder
 #-------------------------------------------------------------------------------
-# Baut eine bootbare Debian-12-ISO mit vorinstalliertem Security-Stack.
+# Baut eine bootbare Debian-13-ISO mit vorinstalliertem Security-Stack.
 # Voraussetzungen: live-build, debootstrap (apt install live-build debootstrap)
 #
 # Nutzung:
@@ -122,7 +122,7 @@ EOF
     if [[ -f "${SCRIPT_DIR}/preseed/b3nsecu-preseed.cfg" ]]; then
         cp "${SCRIPT_DIR}/preseed/b3nsecu-preseed.cfg" \
            config/includes.installer/preseed/
-        log "Preseed eingebunden (Boot: auto=true file=/cdrom/preseed/b3nsecu-preseed.cfg)"
+        log "Preseed eingebunden (Boot: auto=true file=/preseed/b3nsecu-preseed.cfg)"
     fi
 
     # Konfigurationen ins Live-System uebernehmen
@@ -136,6 +136,8 @@ EOF
     mkdir -p config/includes.binary/b3nsecu
     cp -r "${SCRIPT_DIR}/config" config/includes.binary/b3nsecu/ 2>/dev/null || true
     cp "${SCRIPT_DIR}/install.sh" config/includes.binary/b3nsecu/ 2>/dev/null || true
+    # Firstboot-Unit: der late_command des Preseeds kopiert sie nach /etc/systemd/system
+    cp "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.service" config/includes.binary/b3nsecu/
 
     # Hook: User + Auto-Login (Fix fuer "Authentication failure" beim Boot)
     if [[ -f "${SCRIPT_DIR}/hooks-live/live-autologin.hook.chroot" ]]; then
