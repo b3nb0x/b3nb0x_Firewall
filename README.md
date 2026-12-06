@@ -169,11 +169,21 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
 - **v2.4.0 ist noch NICHT Ende-zu-Ende auf einem echten Debian-13-System
   verifiziert** (weder curl|bash noch ISO/Preseed).
 - Die CI prüft: Bash-Syntax, ShellCheck, TUI-Regressionstest, Argument-Tests
-  und `tests/firewall-test.sh` (erzeugte nftables-Regelsätze mit `nft -c`,
+  `tests/archives-test.sh` (signed-by im ISO-Build) und `tests/firewall-test.sh` (erzeugte nftables-Regelsätze mit `nft -c`,
   `--ssh-from`-/Interface-Prüfung, localhost-Bind von Prometheus/node-exporter,
   Suricata-Unit, ISO-Erststart-Regelsatz) sowie die Firstboot-Unit per
   `systemd-analyze verify`.
 - Frühere Versionen (bis v2.1.x) liefen auf Debian 13.7 in QEMU und Docker.
+
+## 📝 Änderungen in v2.4.1
+
+- **ISO-Build:** Jede Fremdquelle (Elastic, Wazuh, Zeek-OBS, Grafana) ist per `signed-by=` an genau
+  ihren Schlüssel gebunden. Die Schlüssel liegen nicht mehr global in `/etc/apt/trusted.gpg.d`,
+  sondern im Paket `b3nsecu-archive-keyrings` (`/usr/share/keyrings/`), das live-build vor dem
+  ersten `apt-get update` installiert. Ein fremder Schlüssel kann damit keine Debian-Pakete mehr
+  signieren. Geprüft mit `tests/archives-test.sh` und einem Lauf gegen die echten Quellen in
+  `debian:trixie` (Gegenprobe mit falschem Schlüssel wird abgelehnt). `build-distro.sh` braucht
+  zusätzlich `dpkg-deb`.
 
 ## 📝 Änderungen in v2.3.0 / v2.4.0
 

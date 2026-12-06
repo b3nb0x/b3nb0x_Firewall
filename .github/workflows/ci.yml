@@ -19,6 +19,8 @@ jobs:
         run: bash tests/tui-test.sh
       - name: Argument-Test
         run: bash tests/args-test.sh
+      - name: ISO-Build Fremdquellen (signed-by)
+        run: bash tests/archives-test.sh
       - name: Firewall-Test (Regelsatz mit nft -c, Validierung, ISO-Erststart)
         run: bash tests/firewall-test.sh
       - name: Firstboot-Unit pruefen
