@@ -179,10 +179,15 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
 
 - **ISO-Build:** Jede Fremdquelle (Elastic, Wazuh, Zeek-OBS, Grafana) ist per `signed-by=` an genau
   ihren Schlüssel gebunden. Die Schlüssel liegen nicht mehr global in `/etc/apt/trusted.gpg.d`,
-  sondern im Paket `b3nsecu-archive-keyrings` (`/usr/share/keyrings/`), das live-build vor dem
-  ersten `apt-get update` installiert. Ein fremder Schlüssel kann damit keine Debian-Pakete mehr
-  signieren. Geprüft mit `tests/archives-test.sh` und einem Lauf gegen die echten Quellen in
-  `debian:trixie` (Gegenprobe mit falschem Schlüssel wird abgelehnt). `build-distro.sh` braucht
+  sondern im Paket `b3nsecu-archive-keyrings` (`/usr/share/keyrings/b3nsecu-iso-*.gpg`), das
+  live-build vor dem ersten `apt-get update` installiert. Ein fremder Schlüssel signiert damit nur
+  noch seine eigene Quelle.
+- **Pinning (ISO und Installer):** Fremdquellen haben die APT-Priorität 100. Sie liefern ihre
+  eigenen Pakete und deren Updates, können aber kein gleichnamiges Debian-Paket (z. B. `libc6`,
+  `openssl`) ersetzen (`/etc/apt/preferences.d/b3nsecu-fremdquellen`).
+- Geprüft mit `tests/archives-test.sh` (CI) und `tests/archives-e2e.sh` (Netz + Docker, gegen die
+  echten Quellen in `debian:trixie`: alle vier signiert, Pinning 100, `libc6` von Debian, falscher
+  Schlüssel wird abgelehnt). Ein vollständiger `lb build` lief nicht. `build-distro.sh` braucht
   zusätzlich `dpkg-deb`.
 
 ## 📝 Änderungen in v2.3.0 / v2.4.0

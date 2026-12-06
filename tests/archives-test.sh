@@ -10,7 +10,7 @@ pass() { echo "PASS: $*"; }
 bad()  { echo "FAIL: $*" >&2; fail=1; }
 
 # shellcheck source=../build-distro.sh
-B3NSECU_BUILD_LIB=1 source "$ROOT/build-distro.sh"
+source "$ROOT/build-distro.sh"
 set +e
 
 # Stub: legt einen Platzhalter-Keyring an, statt herunterzuladen
@@ -57,5 +57,25 @@ else
     bad "genau ein Keyring-Paket in config/archives erwartet, gefunden: ${#deb[@]}"
 fi
 [[ $(wc -l < "$work/needed") -ge 4 ]] && pass "vier Fremdquellen" || bad "weniger als vier Fremdquellen"
+
+# Pinning: jede Fremdquelle mit Prioritaet 100, im Build und identisch in install.sh
+pref="$work/config/archives/b3nsecu.pref.chroot"
+if [[ -f "$pref" ]]; then
+    for host in artifacts.elastic.co packages.wazuh.com apt.grafana.com download.opensuse.org; do
+        grep -qx "Pin-Priority: 100" <<< "$(grep -A1 -x "Pin: origin $host" "$pref")" \
+            && pass "Pinning $host = 100" || bad "Pinning fuer $host fehlt"
+    done
+    inst="$(sed -n "/preferences.d\/b3nsecu-fremdquellen/,/^EOF\$/p" "$ROOT/install.sh" | sed '1d;$d')"
+    [[ "$inst" == "$(cat "$pref")" ]] && pass "install.sh nutzt dasselbe Pinning" || bad "Pinning in install.sh weicht ab"
+else
+    bad "kein Pinning (b3nsecu.pref.chroot)"
+fi
+# Keyrings des Pakets kollidieren nicht mit denen von install.sh
+while read -r kr; do
+    grep -q "$kr" "$ROOT/install.sh" && bad "install.sh schreibt $kr (gehoert dem Paket)" || pass "$kr nur im Paket"
+done < "$work/needed"
+# ausgefuehrt (nicht gesourct) startet build-distro.sh immer den Bau, auch mit gesetzter Variable
+out="$(B3NSECU_BUILD_LIB=1 bash "$ROOT/build-distro.sh" 2>&1)"; rc=$?
+[[ $rc -ne 0 && "$out" == *root* ]] && pass "Variable schaltet den Bau nicht ab" || bad "Bau still uebersprungen (rc=$rc)"
 
 exit "$fail"

@@ -413,6 +413,26 @@ setup_repos() {
             | $SUDO tee /etc/apt/sources.list.d/zeek-obs.list >/dev/null
     fi
 
+    # Fremdquellen duerfen keine Debian-Pakete ersetzen (wie im ISO-Build, build-distro.sh)
+    $SUDO tee /etc/apt/preferences.d/b3nsecu-fremdquellen >/dev/null <<'EOF'
+Explanation: b3nsecu: Fremdquellen duerfen keine Debian-Pakete ersetzen
+Package: *
+Pin: origin artifacts.elastic.co
+Pin-Priority: 100
+
+Package: *
+Pin: origin packages.wazuh.com
+Pin-Priority: 100
+
+Package: *
+Pin: origin apt.grafana.com
+Pin-Priority: 100
+
+Package: *
+Pin: origin download.opensuse.org
+Pin-Priority: 100
+EOF
+
     apt_get update -qq
     ok "Repositorien konfiguriert."
 }
@@ -1176,7 +1196,7 @@ task_harden() {
         # Ohne hinterlegten Key wuerde "PasswordAuthentication no" aussperren
         if $SUDO sh -c 'grep -qsE "^[^#[:space:]]" /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys'; then
             pwauth="PasswordAuthentication no"
-        elif $SUDO sshd -T 2>/dev/null | grep -qx 'passwordauthentication no'; then
+        elif grep -qx 'passwordauthentication no' < <($SUDO sshd -T 2>/dev/null); then
             log "SSH-Passwort-Login ist bereits deaktiviert (z.B. ISO-Preseed) - Key nach ~/.ssh/authorized_keys legen."
         else
             warn "Kein SSH-Key gefunden - Passwort-Login bleibt aktiv (sonst Aussperrung)."

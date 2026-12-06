@@ -40,7 +40,11 @@ verified_key() {
 # kommen NICHT als config/archives/*.key.chroot (die legt live-build nach
 # /etc/apt/trusted.gpg.d, dann duerfte jeder Fremdschluessel auch Debian-Pakete signieren),
 # sondern als kleines Keyring-Paket config/archives/*.deb: live-build installiert es per
-# dpkg -i VOR dem ersten apt-get update, die signed-by-Pfade existieren also schon.
+# dpkg -i VOR dem ersten apt-get update (scripts/build/chroot_archives, Abschnitt
+# "Check local keyring packages" vor "Apt chroot update"; gilt ohne --cache-indices, das
+# hier ausdruecklich aus ist). Zusaetzlich ein Pinning (Prioritaet 100): Eine Fremdquelle
+# kann eigene Pakete liefern, aber kein gleichnamiges Debian-Paket (libc6, openssl) ersetzen.
+# Die Keyrings heissen anders als die von install.sh: Das Paket besitzt seine Dateien allein.
 # Erwartet als aktuelles Verzeichnis das live-build-Verzeichnis (mit config/).
 KEYRING_DIR=/usr/share/keyrings
 write_archives() {
@@ -48,37 +52,39 @@ write_archives() {
     mkdir -p config/archives
     # Reste frueherer Builds entfernen: alte *.key.chroot waeren weiter global vertrauenswuerdig
     rm -f config/archives/*.key config/archives/*.key.chroot config/archives/*.key.binary \
-        config/archives/"${pkg}"_*.deb
+        config/archives/"${pkg}"_*.deb config/archives/b3nsecu.pref.chroot
     rm -f config/includes.chroot/usr/share/keyrings/{elasticsearch,wazuh,zeek-obs}-keyring.gpg
 
     cat > config/archives/elastic.list.chroot <<EOF
-deb [signed-by=${KEYRING_DIR}/elasticsearch-keyring.gpg] https://artifacts.elastic.co/packages/8.x/apt stable main
+deb [signed-by=${KEYRING_DIR}/b3nsecu-iso-elastic.gpg] https://artifacts.elastic.co/packages/8.x/apt stable main
 EOF
     cat > config/archives/wazuh.list.chroot <<EOF
-deb [signed-by=${KEYRING_DIR}/wazuh-keyring.gpg] https://packages.wazuh.com/4.x/apt/ stable main
+deb [signed-by=${KEYRING_DIR}/b3nsecu-iso-wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main
 EOF
     cat > config/archives/zeek-obs.list.chroot <<EOF
-deb [signed-by=${KEYRING_DIR}/zeek-obs-keyring.gpg] https://download.opensuse.org/repositories/security:/zeek/Debian_13/ /
+deb [signed-by=${KEYRING_DIR}/b3nsecu-iso-zeek-obs.gpg] https://download.opensuse.org/repositories/security:/zeek/Debian_13/ /
 EOF
     cat > config/archives/grafana.list.chroot <<EOF
-deb [signed-by=${KEYRING_DIR}/grafana-keyring.gpg] https://apt.grafana.com stable main
+deb [signed-by=${KEYRING_DIR}/b3nsecu-iso-grafana.gpg] https://apt.grafana.com stable main
 EOF
     cat > config/archives/backports.list.chroot <<EOF
 deb http://deb.debian.org/debian trixie-backports main
 EOF
+    fremdquellen_pinning > config/archives/b3nsecu.pref.chroot
 
     # Schluessel herunterladen, Fingerprint pruefen, ins Keyring-Paket legen
     # (Werte wie in install.sh; Elastic/Wazuh/Grafana laut Hersteller, Zeek-OBS Stand 2026-12-06)
     stage="$(mktemp -d)"
-    mkdir -p "${stage}${KEYRING_DIR}" "${stage}/DEBIAN"
+    chmod 0755 "$stage"   # wird zu "/" im Paket; dpkg-deb verlangt 0755 fuer DEBIAN
+    install -d -m 0755 "${stage}/usr" "${stage}/usr/share" "${stage}${KEYRING_DIR}" "${stage}/DEBIAN"
     verified_key https://artifacts.elastic.co/GPG-KEY-elasticsearch \
-        46095ACC8548582C1A2699A9D27D666CD88E42B4 "${stage}${KEYRING_DIR}/elasticsearch-keyring.gpg"
+        46095ACC8548582C1A2699A9D27D666CD88E42B4 "${stage}${KEYRING_DIR}/b3nsecu-iso-elastic.gpg"
     verified_key https://packages.wazuh.com/key/GPG-KEY-WAZUH \
-        0DCFCA5547B19D2A6099506096B3EE5F29111145 "${stage}${KEYRING_DIR}/wazuh-keyring.gpg"
+        0DCFCA5547B19D2A6099506096B3EE5F29111145 "${stage}${KEYRING_DIR}/b3nsecu-iso-wazuh.gpg"
     verified_key "https://download.opensuse.org/repositories/security:/zeek/Debian_13/Release.key" \
-        F9FA0223B56B116C363737EF5DA57BDD6DD785CA "${stage}${KEYRING_DIR}/zeek-obs-keyring.gpg"
+        F9FA0223B56B116C363737EF5DA57BDD6DD785CA "${stage}${KEYRING_DIR}/b3nsecu-iso-zeek-obs.gpg"
     verified_key https://apt.grafana.com/gpg.key \
-        B53AE77BADB630A683046005963FA27710458545 "${stage}${KEYRING_DIR}/grafana-keyring.gpg"
+        B53AE77BADB630A683046005963FA27710458545 "${stage}${KEYRING_DIR}/b3nsecu-iso-grafana.gpg"
     chmod 0644 "${stage}${KEYRING_DIR}"/*.gpg
     cat > "${stage}/DEBIAN/control" <<EOF
 Package: ${pkg}
@@ -93,6 +99,28 @@ EOF
     dpkg-deb --root-owner-group --build "$stage" "config/archives/${pkg}_${VERSION}_all.deb" >/dev/null \
         || { rm -rf "$stage"; die "Keyring-Paket konnte nicht gebaut werden"; }
     rm -rf "$stage"
+}
+
+# APT-Pinning der Fremdquellen (auch von install.sh benutzt, dort per eigener Kopie)
+fremdquellen_pinning() {
+    cat <<'EOF'
+Explanation: b3nsecu: Fremdquellen duerfen keine Debian-Pakete ersetzen
+Package: *
+Pin: origin artifacts.elastic.co
+Pin-Priority: 100
+
+Package: *
+Pin: origin packages.wazuh.com
+Pin-Priority: 100
+
+Package: *
+Pin: origin apt.grafana.com
+Pin-Priority: 100
+
+Package: *
+Pin: origin download.opensuse.org
+Pin-Priority: 100
+EOF
 }
 
 #-------------------------------------------------------------------------------
@@ -266,8 +294,8 @@ parse_args() {
     esac
 }
 
-# Tests laden nur die Funktionen (B3NSECU_BUILD_LIB=1)
-if [[ -z "${B3NSECU_BUILD_LIB:-}" ]]; then
+# Tests laden nur die Funktionen (per source); ausgefuehrt laeuft immer der Bau
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     parse_args "$@"
     check_prerequisites
     configure_live_build
