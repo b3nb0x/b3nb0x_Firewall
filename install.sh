@@ -696,8 +696,14 @@ EOF
     # --- Zeek: Interface konfigurieren -----------------------------------------
     local units=(suricata) u
     if [[ -f /opt/zeek/etc/node.cfg ]]; then
-        log "Konfiguriere Zeek (Interface: ${IFACE_WAN})..."
-        $SUDO sed -i "s/^interface=.*/interface=${IFACE_WAN}/" /opt/zeek/etc/node.cfg
+        # Gateway: am LAN lauschen - am WAN saehe Zeek nur den Verkehr nach dem NAT
+        # (keine Zuordnung zu LAN-Hosts, kein Abgleich mit Suricata-Alerts)
+        local zeek_if="$IFACE_WAN"
+        [[ "$GATEWAY" == "yes" ]] && zeek_if="$IFACE_LAN"
+        log "Konfiguriere Zeek (Interface: ${zeek_if})..."
+        $SUDO sed -i "s/^interface=.*/interface=${zeek_if}/" /opt/zeek/etc/node.cfg
+        $SUDO grep -qx "interface=${zeek_if}" /opt/zeek/etc/node.cfg \
+            || warn "Zeek: interface=${zeek_if} nicht in /opt/zeek/etc/node.cfg gesetzt - Zeek lauscht evtl. am falschen Interface."
         $SUDO tee /etc/systemd/system/zeek.service >/dev/null <<'EOF'
 [Unit]
 Description=Zeek Network Security Monitor
@@ -1191,13 +1197,11 @@ task_harden() {
         fi
     fi
 
-    # Routing nur im Gateway-Modus. Schluessel mit "/": Interface-Namen duerfen Punkte enthalten (VLAN).
-    # accept_ra=2: sonst verliert der Uplink mit aktivem Forwarding seine SLAAC-Adresse/Route.
+    # Routing nur im Gateway-Modus und nur IPv4 (mit NAT). IPv6-Forwarding bleibt aus,
+    # solange weder Prefix Delegation/RA fuers LAN noch v6-Anti-Spoofing eingerichtet sind.
     local fwd=""
     if [[ "$GATEWAY" == "yes" ]]; then
-        fwd="net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
-net/ipv6/conf/${IFACE_WAN}/accept_ra = 2"
+        fwd="net.ipv4.ip_forward = 1"
     fi
     $SUDO tee /etc/sysctl.d/99-b3nsecu.conf >/dev/null <<EOF
 # b3nsecu - Kernel-Haertung

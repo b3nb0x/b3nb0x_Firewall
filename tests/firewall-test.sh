@@ -200,4 +200,8 @@ has   "ISO-Build ersetzt den Platzhalter" "$bd" '@B3NSECU_PASSWORD_HASH@'
 hasnt "Live-Image: kein bekanntes root-Passwort" "$hook" 'root:b3nsecu'
 has   "Live-Image: root gesperrt" "$hook" 'passwd -l root'
 
+hasnt "IPv6-Forwarding aus (kein v6-Routing/PD/Anti-Spoofing konfiguriert)" "$(cat "$ROOT/install.sh")" 'net.ipv6.conf.all.forwarding = 1'
+has   "Zeek im Gateway-Modus am LAN (vor dem NAT)" "$(cat "$ROOT/install.sh")" 'zeek_if="$IFACE_LAN"'
+has   "Zeek-Interface wird nach dem sed geprueft" "$(cat "$ROOT/install.sh")" 'grep -qx "interface=${zeek_if}"'
+
 exit "$fail"

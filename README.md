@@ -200,3 +200,5 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
   gesetzt ist (Marker `/var/lib/b3nsecu/wazuh-api-pass-set`); Zugangsdaten-Sicherungen tragen
   einen Zeitstempel; ohne Enrollment-Passwortpflicht startet der Manager nicht; die
   Agent-Registrierung gilt erst bei `status='connected'` als erfolgreich.
+- **Netz:** IPv6-Forwarding aus (es gab weder Prefix Delegation noch v6-Anti-Spoofing); Zeek
+  lauscht im Gateway-Modus am LAN statt am WAN (sieht Hosts vor dem NAT).
