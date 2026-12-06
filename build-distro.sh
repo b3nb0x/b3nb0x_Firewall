@@ -108,7 +108,8 @@ prometheus
 prometheus-node-exporter
 EOF
 
-    # Zusatzpakete je nach Profil
+    # Zusatzpakete je nach Profil (Liste aus einem frueheren Build nie liegen lassen)
+    rm -f config/package-lists/siem.list.chroot
     if [[ "$PROFILE" == "full" || "$PROFILE" == "siem" ]]; then
         cat > config/package-lists/siem.list.chroot <<EOF
 elasticsearch
@@ -126,19 +127,23 @@ EOF
     fi
 
     # Konfigurationen ins Live-System uebernehmen
-    mkdir -p config/includes.chroot/opt/b3nsecu
-    cp -r "${SCRIPT_DIR}/config"/* config/includes.chroot/opt/b3nsecu/ 2>/dev/null || true
-    cp "${SCRIPT_DIR}/install.sh" config/includes.chroot/opt/b3nsecu/ 2>/dev/null || true
+    mkdir -p config/includes.chroot/opt/b3nsecu config/includes.chroot/etc
+    cp -r "${SCRIPT_DIR}/config"/* config/includes.chroot/opt/b3nsecu/
+    cp "${SCRIPT_DIR}/install.sh" config/includes.chroot/opt/b3nsecu/
+    # Erststart-Regelsatz statt Debian-Default (alles erlaubt): gilt im Live-System
+    # und - weil der Live-Installer 1:1 kopiert - im installierten System bis zum Erststart
+    install -m 755 "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.nft" config/includes.chroot/etc/nftables.conf
 
     # WICHTIG: install.sh + config auch auf die ISO-Root (fuer den Installer!)
     # includes.binary landet direkt auf der ISO unter /b3nsecu/ - der
     # debian-installer kann sie dort per /cdrom/b3nsecu/ erreichen.
     mkdir -p config/includes.binary/b3nsecu
-    cp -r "${SCRIPT_DIR}/config" config/includes.binary/b3nsecu/ 2>/dev/null || true
-    cp "${SCRIPT_DIR}/install.sh" config/includes.binary/b3nsecu/ 2>/dev/null || true
-    # Firstboot-Unit: der late_command des Preseeds kopiert sie nach /etc/systemd/system
+    cp -r "${SCRIPT_DIR}/config" config/includes.binary/b3nsecu/
+    cp "${SCRIPT_DIR}/install.sh" config/includes.binary/b3nsecu/
+    # Firstboot-Unit + late_command + Erststart-Regelsatz; die Unit liest das Profil aus "profile"
     cp "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.service" "${SCRIPT_DIR}/preseed/b3nsecu-late.sh" \
-       config/includes.binary/b3nsecu/
+       "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.nft" config/includes.binary/b3nsecu/
+    printf '%s\n' "$PROFILE" > config/includes.binary/b3nsecu/profile
 
     # Hook: User + Auto-Login (Fix fuer "Authentication failure" beim Boot)
     if [[ -f "${SCRIPT_DIR}/hooks-live/live-autologin.hook.chroot" ]]; then
@@ -153,8 +158,9 @@ EOF
 #!/bin/bash
 set -e
 echo "[b3nsecu] Aktiviere Dienste im Live-System..."
-systemctl enable nftables suricata 2>/dev/null || true
-systemctl enable prometheus prometheus-node-exporter 2>/dev/null || true
+# Nur die Firewall: Prometheus/node-exporter haben keinen Login und lauschen
+# sonst bis zum Erststart-Installer auf allen Interfaces
+systemctl enable nftables 2>/dev/null || true
 HOOK
 
     ok "live-build konfiguriert."
@@ -192,6 +198,11 @@ parse_args() {
         esac
         shift
     done
+    # landet in der ISO (Datei "profile") und von dort als --profile= beim Erststart
+    case "$PROFILE" in
+        full|firewall|sensor|siem|edr|monitor) ;;
+        *) die "Unbekanntes Profil: $PROFILE (full|firewall|sensor|siem|edr|monitor)" ;;
+    esac
 }
 
 parse_args "$@"

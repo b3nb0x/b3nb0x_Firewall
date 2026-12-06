@@ -11,7 +11,7 @@ TimeoutStartSec=infinity
 ExecStartPre=/bin/sh -c 'touch /var/log/b3nsecu-install.log && chmod 600 /var/log/b3nsecu-install.log'
 # ifupdown meldet network-online, bevor "allow-hotplug"-Interfaces per DHCP eine Adresse haben
 ExecStartPre=/bin/sh -c 'i=0; until ip -4 route show default | grep -q .; do i=$$((i+1)); [ $$i -ge 90 ] && exit 1; sleep 2; done'
-ExecStart=/bin/sh -c '/opt/b3nsecu/install.sh --profile=full >>/var/log/b3nsecu-install.log 2>&1 && mkdir -p /var/lib/b3nsecu && touch /var/lib/b3nsecu/installed'
+ExecStart=/bin/sh -c 'p="$$(cat /opt/b3nsecu/profile 2>/dev/null || echo full)"; /opt/b3nsecu/install.sh "--profile=$$p" >>/var/log/b3nsecu-install.log 2>&1 && mkdir -p /var/lib/b3nsecu && touch /var/lib/b3nsecu/installed'
 
 [Install]
 WantedBy=multi-user.target

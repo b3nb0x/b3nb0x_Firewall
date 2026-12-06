@@ -42,14 +42,15 @@ schaltet den SSH-Passwort-Login nur ab, wenn ein `authorized_keys` existiert.
 
 | Modus     | Wann                                                    | Verhalten |
 |-----------|---------------------------------------------------------|-----------|
-| `gateway` | Profil `firewall` mit zwei verschiedenen Interfaces     | Routing + NAT, Suricata als Inline-IPS (NFQUEUE, fail-open) |
-| `host`    | alle anderen Fälle, auch `firewall` mit nur einem Interface | kein Routing/NAT, Suricata nur als IDS; SSH und Management-Ports (1514, 1515, 3000, 9090, 9100, 55000) nur aus privaten Quellnetzen |
+| `gateway` | Profil `firewall` mit zwei verschiedenen Interfaces     | Routing + NAT, Suricata als Inline-IPS (NFQUEUE, fail-open; `--ips-fail-closed` möglich); SSH und Management-Ports (1514, 1515, 3000, 55000) nur vom LAN-Interface |
+| `host`    | alle anderen Fälle, auch `firewall` mit nur einem Interface | kein Routing/NAT, Suricata nur als IDS; SSH und Management-Ports (1514, 1515, 3000, 55000) nur aus privaten Quellnetzen |
 
 Das Regelwerk wird **sofort geladen**: neue eingehende Verbindungen am WAN
 werden ab dann blockiert. Damit du dich bei einer Installation per SSH nicht
 aussperrst, bleibt SSH zusätzlich von der Adresse der laufenden SSH-Sitzung
-erlaubt; mit `--ssh-from=<IP oder Netz>` legst du die Quelle selbst fest. Kibana (5601) und Elasticsearch (9200) lauschen nur
-auf 127.0.0.1 – Zugriff per SSH-Tunnel:
+erlaubt; mit `--ssh-from=<IP oder Netz>` legst du die Quelle selbst fest (nur IPv4/IPv6-Adresse
+oder -Netz, keine Hostnamen, kein `/0`). Kibana (5601), Elasticsearch (9200), Prometheus (9090)
+und node-exporter (9100) lauschen nur auf 127.0.0.1 – Zugriff per SSH-Tunnel:
 
 ```bash
 ssh -L 5601:127.0.0.1:5601 <user>@<appliance>
@@ -73,6 +74,9 @@ bash install.sh --profile=monitor --no-security
 
 # SIEM auf einem Server mit öffentlicher IP, SSH nur von der eigenen Adresse:
 bash install.sh --profile=siem --ssh-from=203.0.113.7
+
+# Gateway, bei dem ohne laufendes IPS nichts durchgehen darf:
+bash install.sh --profile=firewall --iface-wan=ens18 --iface-lan=ens19 --ips-fail-closed
 ```
 
 ## 📦 Enthaltene Pakete
@@ -94,16 +98,21 @@ fail2ban (SSH-Schutz vorkonfiguriert), clamav, yara, lynis, rkhunter
 | SIEM      | Elasticsearch 8.x | 9200 (nur 127.0.0.1, SSH-Tunnel) |
 | Dashboards| Kibana            | 5601 (nur 127.0.0.1, SSH-Tunnel) |
 | EDR       | Wazuh Manager     | 55000 (API), 1514/1515 (Agenten) – nur private Quellnetze |
-| Metrics   | Prometheus        | 9090, 9100 (node-exporter) – nur private Quellnetze |
-| Visuals   | Grafana           | 3000 – nur private Quellnetze |
+| Metrics   | Prometheus        | 9090, 9100 (node-exporter) – nur 127.0.0.1 (Grafana/SSH-Tunnel) |
+| Visuals   | Grafana           | 3000 – Gateway: nur LAN-Interface, Host: nur private Quellnetze |
 | Zugang    | SSH               | 22 – nur private Quellnetze |
 
 ## 🛡️ IPS-Modus (nur Gateway-Modus)
 
 Erlaubter Forward-Traffic geht per nftables `queue` an Suricata. Blockiert wird
 nur, was in `/etc/suricata/drop.conf` steht (ET drop/compromised/ciarmy/malware),
-alles andere erzeugt nur Alerts. Läuft Suricata nicht, wird ungeprüft
-durchgelassen (`bypass`, fail-open). Nach Änderungen an `drop.conf`:
+alles andere erzeugt nur Alerts. Läuft Suricata nicht, wird standardmäßig ungeprüft
+durchgelassen (`bypass`, fail-open) – damit das Internet bei einem Suricata-Absturz
+nicht wegfällt. systemd startet Suricata nach einem Absturz neu (`Restart=on-failure`);
+scheitern Regel-Download oder Start, meldet der Installer „UNVOLLSTÄNDIG“. Mit
+`--ips-fail-closed` wird ohne laufendes Suricata gar nicht weitergeleitet.
+Fehler der täglichen Regel-Aktualisierung: `journalctl -t b3nsecu-suricata-update`.
+Nach Änderungen an `drop.conf`:
 `sudo suricata-update && sudo systemctl restart suricata`.
 
 ## 🔐 Zugangsdaten
@@ -155,8 +164,28 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
 
 ## 🧪 Getestet
 
-- **v2.2.0 ist noch NICHT Ende-zu-Ende auf einem echten Debian-13-System
+- **v2.3.0 ist noch NICHT Ende-zu-Ende auf einem echten Debian-13-System
   verifiziert** (weder curl|bash noch ISO/Preseed).
-- Die CI prüft nur: Bash-Syntax, ShellCheck, TUI-Regressionstest und
-  Argument-Tests (`tests/tui-test.sh`, `tests/args-test.sh`).
+- Die CI prüft: Bash-Syntax, ShellCheck, TUI-Regressionstest, Argument-Tests
+  und `tests/firewall-test.sh` (erzeugte nftables-Regelsätze mit `nft -c`,
+  `--ssh-from`-/Interface-Prüfung, localhost-Bind von Prometheus/node-exporter,
+  Suricata-Unit, ISO-Erststart-Regelsatz) sowie die Firstboot-Unit per
+  `systemd-analyze verify`.
 - Frühere Versionen (bis v2.1.x) liefen auf Debian 13.7 in QEMU und Docker.
+
+## 📝 Änderungen in v2.3.0
+
+- **Gateway:** SSH/Management (22, 1514, 1515, 3000, 55000) nur noch vom LAN-Interface, nicht mehr
+  von jedem Interface außer WAN. **Verhaltensänderung:** Zugriff über weitere Interfaces (VPN, Gast)
+  ist damit gesperrt.
+- **Prometheus (9090) und node-exporter (9100)** lauschen nur noch auf 127.0.0.1 und sind aus der
+  Firewall-Freigabe entfernt (kein Login).
+- **IPS:** Suricata startet nach Absturz neu; fehlgeschlagener Regel-Download oder Start ergibt
+  „UNVOLLSTÄNDIG“; Fehler des täglichen Updates im Journal; neue Option `--ips-fail-closed`.
+- **Eingaben:** `--ssh-from` nur noch echte IPv4/IPv6-Adressen/-Netze (keine Hostnamen, kein `/0`,
+  Oktette ≤ 255); Interfaces `.`/`..` abgelehnt.
+- **ICMP/ICMPv6** vom Netz begrenzt (`limit rate`).
+- **ISO:** Live-Image und frisch installiertes System haben bis zum Erststart einen Drop-Regelsatz
+  statt „alles erlaubt“; Prometheus/node-exporter werden im Live-Image nicht mehr aktiviert; der
+  Erststart nutzt das Build-Profil statt immer `full`; Build-Profil wird geprüft; keine
+  liegengebliebene `siem.list.chroot`; Kopierfehler brechen den Build ab.

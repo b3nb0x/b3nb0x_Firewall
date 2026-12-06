@@ -20,7 +20,7 @@ set -Eeuo pipefail
 # Repo-Schluessel/Configs muessen fuer apt (_apt) und Dienstnutzer lesbar sein; Geheimnisse setzen ihre Rechte selbst
 umask 022
 
-B3N_VERSION="2.2.0"
+B3N_VERSION="2.3.0"
 C_RED='\033[0;31m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'
 C_BLUE='\033[0;34m'; C_CYAN='\033[0;36m'; C_OFF='\033[0m'
 
@@ -42,6 +42,7 @@ IFACE_LAN=""
 INCOMPLETE=""        # gesetzt, wenn ein Standard-Login nicht ersetzt werden konnte -> Exit 1
 SSH_FROM=""          # zusaetzliche SSH-Quelle (--ssh-from oder die laufende SSH-Sitzung)
 GATEWAY="no"         # yes = Profil firewall mit WAN != LAN (Routing/NAT/IPS)
+IPS_FAIL_CLOSED="no" # yes = NFQUEUE ohne bypass (--ips-fail-closed)
 INSTALL_SECURITY_TOOLS="yes"
 ES_PASS=""           # Superuser elastic - nur fuer die Zugangsdaten-Datei
 GRAFANA_ES_PASS=""   # von task_siem gesetzt (User grafana_reader), von task_monitor genutzt
@@ -71,6 +72,8 @@ Optionen:
   --ssh-from=<ip>    SSH zusaetzlich von dieser IP/diesem Netz erlauben
                      (Default: Absender der laufenden SSH-Sitzung)
   --no-security      fail2ban/ClamAV/YARA/Lynis nicht installieren
+  --ips-fail-closed  IPS ohne Bypass: laeuft Suricata nicht, wird NICHT
+                     weitergeleitet (Standard: fail-open, Internet bleibt da)
   --help, -h         diese Hilfe
 EOF
 }
@@ -435,25 +438,62 @@ EOF
 #===============================================================================
 # Host-/Gateway-Firewall (nftables) - fuer ALLE Profile, vor allen Diensten
 #===============================================================================
-setup_nftables() {
-    log "Installiere und konfiguriere nftables..."
-    apt_get install -y -qq nftables
+# Strenge Pruefung fuer --ssh-from: nur IPv4/IPv6-Adresse oder -Netz, keine
+# Hostnamen (nft wuerde sie beim Laden aufloesen; ohne DNS laedt dann gar nichts)
+# und kein /0 (= ganze Welt).
+valid_cidr() {
+    local a="${1:-}" addr pfx="" max
+    [[ -n "$a" && "$a" != *[[:space:]]* ]] || return 1
+    addr="${a%%/*}"
+    if [[ "$a" == */* ]]; then
+        pfx="${a#*/}"
+        [[ "$pfx" =~ ^[0-9]{1,3}$ ]] || return 1
+        pfx=$((10#$pfx))
+    fi
+    if [[ "$addr" == *:* ]]; then
+        [[ "$addr" =~ ^[0-9A-Fa-f:]{2,39}$ && "$addr" == *::* || "$addr" =~ ^([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}$ ]] || return 1
+        [[ "$addr" != *:::* ]] || return 1
+        max=128
+    else
+        [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+        local o
+        for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+        max=32
+    fi
+    [[ -z "$pfx" ]] || (( pfx >= 1 && pfx <= max ))
+}
 
-    # Kibana (5601) und Elasticsearch (9200) fehlen bewusst: beide lauschen nur auf 127.0.0.1
-    local ports="22, 1514, 1515, 3000, 9090, 9100, 55000"
-    local mode="host" src_rules fwd_rules="" extra=""
+# Interface-Namen landen in nftables/sysctl/systemd-Dateien: nur echte Interfaces
+# (".", ".." und Verzeichnisse ohne ifindex sind keine).
+valid_iface() {
+    local x="${1:-}"
+    [[ $x =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,14}$ && "$x" != "." && "$x" != ".." ]] \
+        && [[ -r /sys/class/net/$x/ifindex ]]
+}
+
+# Gibt den nftables-Regelsatz aus (GATEWAY, IFACE_WAN/LAN, SSH_FROM, IPS_FAIL_CLOSED)
+nft_ruleset() {
+    # Kibana (5601), Elasticsearch (9200), Prometheus (9090) und node-exporter (9100)
+    # fehlen bewusst: sie lauschen nur auf 127.0.0.1 (Zugriff per SSH-Tunnel/Grafana)
+    local ports="22, 1514, 1515, 3000, 55000"
+    local mode="host" src_rules fwd_rules="" extra="" queue="queue flags bypass to 0"
+    [[ "${IPS_FAIL_CLOSED:-no}" == "yes" ]] && queue="queue to 0"
     if [[ "$GATEWAY" == "yes" ]]; then
         mode="gateway (WAN: ${IFACE_WAN} | LAN: ${IFACE_LAN})"
-        src_rules="        iifname != \"${IFACE_WAN}\" tcp dport { ${ports} } accept"
+        # Management nur vom LAN-Interface - nicht von jedem Interface ausser WAN
+        # (VPN-, Gast- oder spaeter hinzugefuegte Interfaces waeren sonst offen)
+        src_rules="        iifname \"${IFACE_LAN}\" tcp dport { ${ports} } accept"
         fwd_rules="        ct state invalid drop
         ct state established,related accept
         iifname \"${IFACE_LAN}\" oifname \"${IFACE_WAN}\" accept"
         extra="
     # IPS: erlaubten Forward-Traffic an Suricata (NFQUEUE 0) uebergeben.
-    # priority 10 = nach dem Filter; bypass = fail-open, falls Suricata nicht laeuft.
+    # priority 10 = nach dem Filter. Standard: bypass = fail-open, falls Suricata
+    # nicht laeuft (Internet bleibt erreichbar). --ips-fail-closed: ohne bypass,
+    # dann ist ohne laufendes Suricata kein Forwarding moeglich.
     chain ips {
         type filter hook forward priority 10; policy accept;
-        queue flags bypass to 0
+        ${queue}
     }
 }
 
@@ -466,24 +506,13 @@ table ip nat {
         src_rules="        ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { ${ports} } accept
         ip6 saddr { fe80::/10, fc00::/7 } tcp dport { ${ports} } accept"
     fi
-
-    # Wer per SSH ueber eine oeffentliche IP installiert, saegt sich sonst den Ast ab
-    local ssh_conn="${SSH_CONNECTION:-}" ssh_auto
-    ssh_auto="${ssh_conn%% *}"
-    # sudo verwirft SSH_CONNECTION - dann die Herkunft des Terminals nehmen
-    [[ -n "$ssh_auto" ]] || ssh_auto="$(who -m 2>/dev/null | sed -n 's/.*(\([0-9A-Fa-f.:]*\))$/\1/p' || true)"
-    SSH_FROM="${SSH_FROM:-$ssh_auto}"
-    if [[ -n "$SSH_FROM" ]]; then
-        [[ "$SSH_FROM" =~ ^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$ ]] || die "Ungueltige --ssh-from-Adresse: $SSH_FROM"
+    if [[ -n "${SSH_FROM:-}" ]]; then
         local fam="ip"; [[ "$SSH_FROM" == *:* ]] && fam="ip6"
         src_rules+="
         ${fam} saddr ${SSH_FROM} tcp dport 22 accept"
-        warn "SSH bleibt zusaetzlich von ${SSH_FROM} erlaubt (/etc/nftables.conf)."
     fi
 
-    local nft_tmp
-    nft_tmp="$($SUDO mktemp /etc/nftables.conf.XXXXXX)"
-    $SUDO tee "$nft_tmp" >/dev/null <<NFT
+    cat <<NFT
 #!/usr/sbin/nft -f
 # b3nsecu Firewall - nftables Regelsatz v${B3N_VERSION}
 # Modus: ${mode}
@@ -498,11 +527,12 @@ table inet filter {
         ct state established,related accept
         ct state invalid drop
 
-        # SSH + Management/Wazuh-Agenten: gateway = nie vom WAN, host = nur private Quellnetze
+        # SSH + Management/Wazuh-Agenten: gateway = nur vom LAN, host = nur private Quellnetze
 ${src_rules}
 
-        ip protocol icmp accept
-        ip6 nexthdr icmpv6 accept
+        # ICMP/ICMPv6 erlaubt (PMTU, NDP), aber begrenzt
+        ip protocol icmp limit rate 20/second accept
+        ip6 nexthdr icmpv6 limit rate 50/second accept
         ip6 saddr fe80::/10 udp dport 546 accept
 
         limit rate 5/second log prefix "nft-drop-input: " level warn
@@ -519,6 +549,29 @@ ${fwd_rules}
 ${extra}
 }
 NFT
+}
+
+setup_nftables() {
+    log "Installiere und konfiguriere nftables..."
+    apt_get install -y -qq nftables
+
+    local mode="host"
+    [[ "$GATEWAY" == "yes" ]] && mode="gateway (WAN: ${IFACE_WAN} | LAN: ${IFACE_LAN})"
+
+    # Wer per SSH ueber eine oeffentliche IP installiert, saegt sich sonst den Ast ab
+    local ssh_conn="${SSH_CONNECTION:-}" ssh_auto
+    ssh_auto="${ssh_conn%% *}"
+    # sudo verwirft SSH_CONNECTION - dann die Herkunft des Terminals nehmen
+    [[ -n "$ssh_auto" ]] || ssh_auto="$(who -m 2>/dev/null | sed -n 's/.*(\([0-9A-Fa-f.:]*\))$/\1/p' || true)"
+    SSH_FROM="${SSH_FROM:-$ssh_auto}"
+    if [[ -n "$SSH_FROM" ]]; then
+        valid_cidr "$SSH_FROM" || die "Ungueltige --ssh-from-Adresse: $SSH_FROM"
+        warn "SSH bleibt zusaetzlich von ${SSH_FROM} erlaubt (/etc/nftables.conf)."
+    fi
+
+    local nft_tmp
+    nft_tmp="$($SUDO mktemp /etc/nftables.conf.XXXXXX)"
+    nft_ruleset | $SUDO tee "$nft_tmp" >/dev/null
 
     # In Containern ohne NET_ADMIN kann nft nicht pruefen - dort wird auch nichts geladen
     # Erst pruefen, dann ersetzen - ein kaputter Regelsatz hiesse beim naechsten Boot: gar kein Filter
@@ -550,6 +603,20 @@ NFT
 #===============================================================================
 # Task: Firewall (Suricata IPS + Zeek) / Sensor (Suricata IDS + Zeek)
 #===============================================================================
+# systemd-Override fuer Suricata: eigene Argumente, Neustart nach Absturz
+# (im Inline-Modus heisst "Suricata aus": fail-open bzw. kein Forwarding)
+suricata_override() {
+    cat <<EOF
+[Service]
+Type=simple
+PIDFile=
+ExecStart=
+ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml $1
+Restart=on-failure
+RestartSec=5
+EOF
+}
+
 task_firewall() {
     local mode="${1:-firewall}"   # nur fuer Meldungen; IPS vs. IDS entscheidet GATEWAY
     log "Installiere ${mode}-Stack: Suricata + Zeek..."
@@ -569,13 +636,22 @@ group:emerging-malware.rules
 EOF
     fi
     log "Lade Suricata-Regeln (ET Open via suricata-update)..."
-    $SUDO suricata-update -q || warn "suricata-update fehlgeschlagen - spaeter manuell ausfuehren."
+    if ! $SUDO suricata-update -q; then
+        # ohne Regeln erkennt/blockt Suricata nichts - das ist kein "fertig"
+        warn "suricata-update fehlgeschlagen - Suricata laeuft OHNE Regeln."
+        INCOMPLETE+=" suricata(keine-Regeln)"
+    fi
 
-    # Regeln taeglich aktualisieren (sonst bleibt der Stand vom Installationstag)
+    # Regeln taeglich aktualisieren (sonst bleibt der Stand vom Installationstag);
+    # Fehler landen im Journal (journalctl -t b3nsecu-suricata-update)
     $SUDO tee /etc/cron.daily/b3nsecu-suricata-update >/dev/null <<'EOF'
 #!/bin/sh
-suricata-update -q || exit 0
-systemctl try-reload-or-restart suricata 2>/dev/null || true
+if ! out="$(suricata-update -q 2>&1)"; then
+    logger -p daemon.err -t b3nsecu-suricata-update "suricata-update fehlgeschlagen: $out"
+    exit 1
+fi
+systemctl try-reload-or-restart suricata \
+    || logger -p daemon.err -t b3nsecu-suricata-update "Suricata-Reload fehlgeschlagen"
 EOF
     $SUDO chmod 755 /etc/cron.daily/b3nsecu-suricata-update
 
@@ -584,13 +660,7 @@ EOF
     [[ "$GATEWAY" == "yes" ]] && suri_args="-q 0"
     log "Konfiguriere Suricata (${suri_args})..."
     $SUDO mkdir -p /etc/systemd/system/suricata.service.d
-    $SUDO tee /etc/systemd/system/suricata.service.d/override.conf >/dev/null <<EOF
-[Service]
-Type=simple
-PIDFile=
-ExecStart=
-ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml ${suri_args}
-EOF
+    suricata_override "$suri_args" | $SUDO tee /etc/systemd/system/suricata.service.d/override.conf >/dev/null
 
     # --- Zeek: Interface konfigurieren -----------------------------------------
     local units=(suricata) u
@@ -621,7 +691,11 @@ EOF
         $SUDO systemctl daemon-reload
         for u in "${units[@]}"; do
             $SUDO systemctl enable "$u" >/dev/null 2>&1 || warn "Dienst ${u} konnte nicht aktiviert werden."
-            $SUDO systemctl restart "$u" || warn "Dienst ${u} konnte nicht gestartet werden (journalctl -u ${u})."
+            if ! $SUDO systemctl restart "$u"; then
+                warn "Dienst ${u} konnte nicht gestartet werden (journalctl -u ${u})."
+                # Suricata ist der Schutz: ohne sie ist das IPS aus (fail-open) bzw. das Forwarding tot
+                [[ "$u" == suricata ]] && INCOMPLETE+=" suricata(start-fehlgeschlagen)"
+            fi
         done
         ok "${mode}-Stack konfiguriert (Suricata ${suri_args}, Interface: ${IFACE_WAN})."
     else
@@ -865,10 +939,24 @@ set_wazuh_api_pass() {
 #===============================================================================
 # Task: Monitoring (Prometheus + Grafana)
 #===============================================================================
+# Prometheus und node-exporter haben keinen Login -> nur localhost.
+# Grafana fragt Prometheus ueber localhost ab; Zugriff von aussen nur ueber Grafana.
+# $1 = Wurzelverzeichnis (Tests), Standard /
+write_monitor_defaults() {
+    local root="${1:-}"
+    $SUDO mkdir -p "${root}/etc/default"
+    printf '%s\n' '# b3nsecu: ohne Login -> nur localhost (Zugriff ueber Grafana oder SSH-Tunnel)' \
+        'ARGS="--web.listen-address=127.0.0.1:9090"' \
+        | $SUDO tee "${root}/etc/default/prometheus" >/dev/null
+    printf '%s\n' '# b3nsecu: ohne Login -> nur localhost' \
+        'ARGS="--web.listen-address=127.0.0.1:9100"' \
+        | $SUDO tee "${root}/etc/default/prometheus-node-exporter" >/dev/null
+}
+
 task_monitor() {
     log "Installiere Prometheus + Grafana..."
     apt_get install -y -qq prometheus prometheus-node-exporter grafana
-
+    write_monitor_defaults ""   # "" = echtes Wurzelverzeichnis
     # Grafana-Provisioning: Datasources + Dashboards
     log "Konfiguriere Grafana-Provisioning..."
     $SUDO mkdir -p /etc/grafana/provisioning/datasources \
@@ -1099,7 +1187,8 @@ show_summary() {
     echo -e "  Komponenten:  ${C_CYAN}${SELECTED[*]}${C_OFF}"
     echo -e "  WAN:     ${C_CYAN}${IFACE_WAN:-n/a}${C_OFF}  |  LAN: ${C_CYAN}${IFACE_LAN:-n/a}${C_OFF}"
     if [[ "$GATEWAY" == "yes" ]]; then
-        echo -e "  Firewall: Gateway (NAT auf ${IFACE_WAN}, Suricata IPS inline NFQUEUE 0, fail-open)"
+        local ips_mode="fail-open"; [[ "$IPS_FAIL_CLOSED" == "yes" ]] && ips_mode="fail-closed"
+        echo -e "  Firewall: Gateway (NAT auf ${IFACE_WAN}, Suricata IPS inline NFQUEUE 0, ${ips_mode}; Management nur von ${IFACE_LAN})"
     else
         echo -e "  Firewall: Host-Regelsatz (kein Routing/NAT; SSH/Management nur aus privaten Netzen)"
     fi
@@ -1173,9 +1262,10 @@ main() {
                 --iface-wan=*)  IFACE_WAN="${1#*=}" ;;
                 --iface-lan=*)  IFACE_LAN="${1#*=}" ;;
                 --ssh-from=*)   SSH_FROM="${1#*=}"
-                                [[ "$SSH_FROM" =~ ^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$ && "$SSH_FROM" != */0 ]] \
-                                    || die "Ungueltige --ssh-from-Adresse: $SSH_FROM" ;;
+                                valid_cidr "$SSH_FROM" \
+                                    || die "Ungueltige --ssh-from-Adresse: $SSH_FROM (IPv4/IPv6-Adresse oder -Netz, kein /0)" ;;
                 --no-security)  INSTALL_SECURITY_TOOLS="no" ;;
+                --ips-fail-closed) IPS_FAIL_CLOSED="yes" ;;
                 --help|-h)      usage; exit 0 ;;
                 *) die "Unbekanntes Argument: $1 (siehe --help)" ;;
             esac
@@ -1192,8 +1282,7 @@ main() {
         [[ -n "$IFACE_WAN" ]] || die "Kein WAN-Interface erkannt. Nutze --iface-wan=<name>."
         local x
         for x in "$IFACE_WAN" "$IFACE_LAN"; do
-            [[ $x =~ ^[A-Za-z0-9._-]{1,15}$ ]] && [[ -d /sys/class/net/$x ]] \
-                || die "Ungueltiges oder unbekanntes Interface: '$x'"
+            valid_iface "$x" || die "Ungueltiges oder unbekanntes Interface: '$x'"
         done
     fi
     if has_component firewall; then

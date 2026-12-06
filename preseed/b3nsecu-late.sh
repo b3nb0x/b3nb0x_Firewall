@@ -50,5 +50,10 @@ in-target sh -c 'dpkg -s openssh-server >/dev/null 2>&1 || DEBIAN_FRONTEND=nonin
 mkdir -p "$T/opt/b3nsecu"
 cp -r /cdrom/b3nsecu/* "$T/opt/b3nsecu/"
 chmod +x "$T/opt/b3nsecu/install.sh"
+# Bis install.sh den endgueltigen Regelsatz schreibt: nur Antworten + SSH aus privaten Netzen
+cp "$T/opt/b3nsecu/b3nsecu-firstboot.nft" "$T/etc/nftables.conf"   # busybox im d-i: kein "install"
+chmod 755 "$T/etc/nftables.conf"
+in-target sh -c 'dpkg -s nftables >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y nftables'
+in-target systemctl enable nftables
 cp "$T/opt/b3nsecu/b3nsecu-firstboot.service" "$T/etc/systemd/system/"
 in-target systemctl enable b3nsecu-firstboot.service

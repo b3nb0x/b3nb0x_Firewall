@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Werkzeuge
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck nftables
       - name: Syntax
         run: for f in install.sh build-distro.sh preseed/b3nsecu-late.sh config/wazuh/enroll-agent.sh hooks-live/*.chroot tests/*.sh; do bash -n "$f"; done
       - name: ShellCheck
@@ -17,3 +19,7 @@ jobs:
         run: bash tests/tui-test.sh
       - name: Argument-Test
         run: bash tests/args-test.sh
+      - name: Firewall-Test (Regelsatz mit nft -c, Validierung, ISO-Erststart)
+        run: bash tests/firewall-test.sh
+      - name: Firstboot-Unit pruefen
+        run: systemd-analyze verify preseed/b3nsecu-firstboot.service 2>&1 | grep -v -e 'Command /opt/b3nsecu' -e 'not executable' | (! grep -i -e error -e invalid)
