@@ -177,6 +177,12 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
 
 ## 📝 Änderungen in v2.4.1
 
+- **ISO je Profil:** Das Live-Image enthält nur die Pakete seines Profils (z. B. `firewall`:
+  Suricata und Zeek, kein Wazuh/Grafana). Bisher lagen `wazuh-manager` und `grafana` in jedem
+  ISO, ihre Paketquelle richtete der Erststart aber nur bei `edr` bzw. `monitor` ein: Sie
+  bekamen keine Sicherheitsupdates. **Verhaltensänderung** für ISOs mit `firewall`, `sensor`,
+  `siem`, `edr` oder `monitor`.
+
 - **ISO-Build:** Jede Fremdquelle (Elastic, Wazuh, Zeek-OBS, Grafana) ist per `signed-by=` an genau
   ihren Schlüssel gebunden. Die Schlüssel liegen nicht mehr global in `/etc/apt/trusted.gpg.d`,
   sondern im Paket `b3nsecu-archive-keyrings` (`/usr/share/keyrings/b3nsecu-iso-*.gpg`), das

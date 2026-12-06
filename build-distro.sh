@@ -123,6 +123,18 @@ Pin-Priority: 100
 EOF
 }
 
+# Pakete im Live-Image je Profil. Nur was install.sh fuer dasselbe Profil auch als
+# Paketquelle einrichtet: Sonst bliebe z. B. wazuh-manager im Profil "firewall" ohne
+# Sicherheitsupdates (Quelle nur bei edr). Zuordnung wie install.sh (full = alle).
+profil_pakete() {
+    local p="$1"
+    printf '%s\n' linux-image-amd64 live-boot systemd-sysv sudo openssh-client nftables
+    case "$p" in full|firewall|sensor) printf '%s\n' suricata zeek ;; esac
+    case "$p" in full|siem) printf '%s\n' elasticsearch logstash kibana ;; esac
+    case "$p" in full|edr) printf '%s\n' wazuh-manager ;; esac
+    case "$p" in full|monitor) printf '%s\n' grafana prometheus prometheus-node-exporter ;; esac
+}
+
 #-------------------------------------------------------------------------------
 # Voraussetzungen pruefen
 #-------------------------------------------------------------------------------
@@ -164,30 +176,9 @@ configure_live_build() {
 
     # Paketliste fuer das Live-Image
     mkdir -p config/package-lists config/hooks/live/
-    cat > config/package-lists/b3nsecu.list.chroot <<EOF
-linux-image-amd64
-live-boot
-systemd-sysv
-sudo
-openssh-client
-nftables
-suricata
-zeek
-wazuh-manager
-grafana
-prometheus
-prometheus-node-exporter
-EOF
-
-    # Zusatzpakete je nach Profil (Liste aus einem frueheren Build nie liegen lassen)
+    profil_pakete "$PROFILE" > config/package-lists/b3nsecu.list.chroot
+    # frueher eigene Liste fuer SIEM: aus einem alten Build nie liegen lassen
     rm -f config/package-lists/siem.list.chroot
-    if [[ "$PROFILE" == "full" || "$PROFILE" == "siem" ]]; then
-        cat > config/package-lists/siem.list.chroot <<EOF
-elasticsearch
-logstash
-kibana
-EOF
-    fi
 
     # Preseed fuer Unattended-Installation einbinden
     mkdir -p config/includes.installer/preseed

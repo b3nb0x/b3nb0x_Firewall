@@ -78,4 +78,24 @@ done < "$work/needed"
 out="$(B3NSECU_BUILD_LIB=1 bash "$ROOT/build-distro.sh" 2>&1)"; rc=$?
 [[ $rc -ne 0 && "$out" == *root* ]] && pass "Variable schaltet den Bau nicht ab" || bad "Bau still uebersprungen (rc=$rc)"
 
+# Pakete je Profil: nur aus Quellen, die install.sh fuer dieses Profil einrichtet
+declare -F profil_pakete >/dev/null && pass "profil_pakete vorhanden" || bad "profil_pakete fehlt"
+grep -q 'profil_pakete "$PROFILE" > config/package-lists/b3nsecu.list.chroot' "$ROOT/build-distro.sh" \
+    && pass "Paketliste kommt aus profil_pakete" || bad "Paketliste nicht je Profil"
+[[ $(profil_pakete full | wc -l) -eq 15 ]] && pass "full enthaelt alles" || bad "full unvollstaendig"
+declare -A QUELLE=([elasticsearch]=siem [logstash]=siem [kibana]=siem [wazuh-manager]=edr
+    [grafana]=monitor [zeek]="firewall sensor")
+for profil in full firewall sensor siem edr monitor; do
+    while read -r paket; do
+        [[ -n "${QUELLE[$paket]:-}" ]] || continue
+        ok=0
+        for komp in ${QUELLE[$paket]}; do
+            [[ "$profil" == full || "$profil" == "$komp" ]] && ok=1
+        done
+        [[ $ok == 1 ]] && pass "$profil: $paket mit Updatequelle" || bad "$profil: $paket ohne Updatequelle"
+    done < <(profil_pakete "$profil")
+done
+[[ "$(profil_pakete firewall | grep -c 'wazuh\|grafana\|elasticsearch')" == 0 ]] \
+    && pass "firewall-ISO ohne wazuh/grafana/elastic" || bad "firewall-ISO mit fremden Paketen"
+
 exit "$fail"
