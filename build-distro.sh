@@ -20,13 +20,26 @@ log()  { echo -e "\033[0;34m[BUILD]\033[0m $*"; }
 ok()   { echo -e "\033[0;32m[ OK  ]\033[0m $*"; }
 die()  { echo -e "\033[0;31m[FEHLER]\033[0m $*" >&2; exit 1; }
 
+# Schluessel laden, Fingerprint (Primaerschluessel) pruefen, erst dann ablegen
+# $1 = URL, $2 = erwarteter Fingerprint, $3 = Ziel (binaerer Keyring)
+verified_key() {
+    local tmp got
+    tmp="$(mktemp -d)"
+    curl -fsSL "$1" -o "$tmp/key.asc" || { rm -rf "$tmp"; die "Download fehlgeschlagen: $1"; }
+    got="$(GNUPGHOME="$tmp" gpg --batch --show-keys --with-colons "$tmp/key.asc" 2>/dev/null \
+        | awk -F: '/^pub/{p=1;next} p&&/^fpr/{print $10; exit}')"
+    [[ "$got" == "$2" ]] || { rm -rf "$tmp"; die "Fingerprint passt nicht fuer $1: erwartet $2, erhalten ${got:-keiner}"; }
+    GNUPGHOME="$tmp" gpg --batch --yes --dearmor -o "$3" "$tmp/key.asc"
+    rm -rf "$tmp"
+}
+
 #-------------------------------------------------------------------------------
 # Voraussetzungen pruefen
 #-------------------------------------------------------------------------------
 check_prerequisites() {
     [[ $EUID -eq 0 ]] || die "Bitte als root ausfuehren (sudo ./build-distro.sh)"
-    for cmd in lb debootstrap git; do
-        command -v "$cmd" >/dev/null || die "'$cmd' fehlt. Installation: apt install live-build debootstrap git"
+    for cmd in lb debootstrap git openssl gpg curl; do
+        command -v "$cmd" >/dev/null || die "'$cmd' fehlt. Installation: apt install live-build debootstrap git openssl gnupg curl"
     done
     log "Voraussetzungen erfuellt."
 }
@@ -71,19 +84,20 @@ EOF
     cat > config/archives/grafana.list.chroot <<EOF
 deb https://apt.grafana.com stable main
 EOF
-    curl -fsSL https://apt.grafana.com/gpg.key \
-        | gpg --batch --yes --dearmor -o config/archives/grafana.key.chroot
     cat > config/archives/backports.list.chroot <<EOF
 deb http://deb.debian.org/debian trixie-backports main
 EOF
 
-    # GPG-Keys fuer die externen Repos herunterladen
-    curl -fsSL https://artifacts.elastic.co/GPG-KEY-elasticsearch \
-        | gpg --batch --yes --dearmor -o config/archives/elastic.key.chroot
-    curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH \
-        | gpg --batch --yes --dearmor -o config/archives/wazuh.key.chroot
-    curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/Debian_13/Release.key" \
-        | gpg --batch --yes --dearmor -o config/archives/zeek-obs.key.chroot
+    # GPG-Keys fuer die externen Repos: herunterladen, Fingerprint pruefen, dann ablegen
+    # (Werte wie in install.sh; Elastic/Wazuh/Grafana laut Hersteller, Zeek-OBS Stand 2026-12-06)
+    verified_key https://artifacts.elastic.co/GPG-KEY-elasticsearch \
+        46095ACC8548582C1A2699A9D27D666CD88E42B4 config/archives/elastic.key.chroot
+    verified_key https://packages.wazuh.com/key/GPG-KEY-WAZUH \
+        0DCFCA5547B19D2A6099506096B3EE5F29111145 config/archives/wazuh.key.chroot
+    verified_key "https://download.opensuse.org/repositories/security:/zeek/Debian_13/Release.key" \
+        F9FA0223B56B116C363737EF5DA57BDD6DD785CA config/archives/zeek-obs.key.chroot
+    verified_key https://apt.grafana.com/gpg.key \
+        B53AE77BADB630A683046005963FA27710458545 config/archives/grafana.key.chroot
 
     # Keys ins Chroot kopieren (signed-by= zeigt auf /usr/share/keyrings/)
     mkdir -p config/includes.chroot/usr/share/keyrings
@@ -121,8 +135,26 @@ EOF
     # Preseed fuer Unattended-Installation einbinden
     mkdir -p config/includes.installer/preseed
     if [[ -f "${SCRIPT_DIR}/preseed/b3nsecu-preseed.cfg" ]]; then
-        cp "${SCRIPT_DIR}/preseed/b3nsecu-preseed.cfg" \
-           config/includes.installer/preseed/
+        # Admin-Passwort pro Build: zufaellig (oder B3NSECU_PASSWORD_HASH vorgeben).
+        # Ein Hash im Repo waere ein oeffentlich bekanntes Passwort.
+        local hash="${B3NSECU_PASSWORD_HASH:-}" pw=""
+        if [[ -z "$hash" ]]; then
+            pw="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)"
+            hash="$(printf '%s\n' "$pw" | openssl passwd -6 -stdin)"
+        fi
+        [[ "$hash" =~ ^\$[0-9a-z]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+$ ]] || die "Ungueltiger Passwort-Hash"
+        # | als sed-Trenner: kommt in crypt-Hashes nicht vor
+        sed "s|@B3NSECU_PASSWORD_HASH@|${hash}|" "${SCRIPT_DIR}/preseed/b3nsecu-preseed.cfg" \
+            > config/includes.installer/preseed/b3nsecu-preseed.cfg
+        ! grep -q '@B3NSECU_PASSWORD_HASH@' config/includes.installer/preseed/b3nsecu-preseed.cfg \
+            || die "Passwort-Platzhalter im Preseed nicht ersetzt"
+        if [[ -n "$pw" ]]; then
+            mkdir -p "${SCRIPT_DIR}/images"
+            CRED_OUT="${SCRIPT_DIR}/images/b3nsecu-${VERSION}-amd64.credentials"
+            ( umask 077; printf 'b3nsecu ISO %s (Profil %s) - Konsolen-Login: b3nsecu / %s\n(Wechsel beim ersten Login erzwungen)\n' \
+                "$VERSION" "$PROFILE" "$pw" > "$CRED_OUT" )
+            log "Admin-Passwort fuer diese ISO: ${CRED_OUT} (nur root)"
+        fi
         log "Preseed eingebunden (Boot: auto=true file=/preseed/b3nsecu-preseed.cfg)"
     fi
 

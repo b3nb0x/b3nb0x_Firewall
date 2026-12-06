@@ -117,4 +117,87 @@ else
     bad "preseed/b3nsecu-firstboot.nft fehlt"
 fi
 
+# --- Repo-Schluessel: nur mit passendem Fingerprint ------------------------------
+if command -v gpg >/dev/null; then
+    kd="$(mktemp -d)"; mkdir -m 700 "$kd/gnupg"
+    GNUPGHOME="$kd/gnupg" gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
+        --quick-gen-key "b3nsecu test <t@example.invalid>" ed25519 sign never 2>/dev/null
+    tfpr="$(GNUPGHOME="$kd/gnupg" gpg --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr/{print $10; exit}')"
+    GNUPGHOME="$kd/gnupg" gpg --armor --export > "$kd/key.asc" 2>/dev/null
+    SUDO="" fetch_repo_key "file://$kd/key.asc" "$tfpr" "$kd/ok.gpg" >/dev/null 2>&1
+    if [[ -s "$kd/ok.gpg" ]]; then pass "Schluessel mit passendem Fingerprint wird installiert"
+    else bad "Schluessel mit passendem Fingerprint wird installiert"; fi
+    ( SUDO="" fetch_repo_key "file://$kd/key.asc" "0000000000000000000000000000000000000000" "$kd/bad.gpg" ) >/dev/null 2>&1
+    rc=$?
+    if [[ $rc -ne 0 && ! -e "$kd/bad.gpg" ]]; then pass "Falscher Fingerprint: Abbruch, kein Keyring"
+    else bad "Falscher Fingerprint: Abbruch, kein Keyring (rc=$rc)"; fi
+    gpgconf --homedir "$kd/gnupg" --kill gpg-agent 2>/dev/null
+    rm -rf "$kd"
+else
+    echo "SKIP: gpg fehlt"
+fi
+for s in install.sh build-distro.sh config/wazuh/enroll-agent.sh; do
+    n="$(grep -c -- '--dearmor' "$ROOT/$s")"
+    if [[ "$n" -le 1 ]]; then pass "$s: --dearmor nur im Fingerprint-Helfer ($n)"
+    else bad "$s: --dearmor $n-mal - ungepruefte Schluessel-Downloads?"; fi
+done
+has "Fingerprint Elastic hinterlegt" "$(cat "$ROOT/install.sh")" '46095ACC8548582C1A2699A9D27D666CD88E42B4'
+has "Fingerprint Wazuh im Agent-Skript" "$(cat "$ROOT/config/wazuh/enroll-agent.sh")" '0DCFCA5547B19D2A6099506096B3EE5F29111145'
+has "Fingerprints im ISO-Build" "$(cat "$ROOT/build-distro.sh")" 'B53AE77BADB630A683046005963FA27710458545'
+
+# --- Wazuh: Wiederholungslauf stoppt keinen funktionierenden Manager ------------
+wt="$(mktemp -d)"
+sleep() { :; }
+SYSTEMCTL_LOG="$wt/systemctl.log"
+systemctl() { echo "$*" >> "$SYSTEMCTL_LOG"; }
+curl() { return 0; }   # Login wazuh/wazuh scheitert (Passwort frueher geaendert)
+SUDO="" CRED_FILE="$wt/cred.txt" CRED_INIT=no B3N_STATE_DIR="$wt/state" INCOMPLETE=""
+set_wazuh_api_pass >/dev/null 2>&1
+if grep -q "disable --now wazuh-manager" "$SYSTEMCTL_LOG" 2>/dev/null && [[ "$INCOMPLETE" == *wazuh* ]]; then
+    pass "Erstinstallation ohne gesetztes Passwort: Manager gestoppt"
+else bad "Erstinstallation ohne gesetztes Passwort: Manager gestoppt"; fi
+: > "$SYSTEMCTL_LOG"; mkdir -p "$wt/state"; touch "$wt/state/wazuh-api-pass-set"
+CRED_INIT=no INCOMPLETE=""
+set_wazuh_api_pass >/dev/null 2>&1
+if ! grep -q "disable" "$SYSTEMCTL_LOG" 2>/dev/null && [[ -z "$INCOMPLETE" ]]; then
+    pass "Wiederholungslauf (Passwort schon gesetzt): Manager laeuft weiter"
+else bad "Wiederholungslauf (Passwort schon gesetzt): Manager laeuft weiter"; fi
+rm -f "$wt/state/wazuh-api-pass-set"
+curl() { if [[ " $* " == *" -w "* ]]; then echo 200; else echo "aaa.bbb.ccc"; fi; cat >/dev/null 2>&1 || true; }
+CRED_INIT=no INCOMPLETE=""
+set_wazuh_api_pass >/dev/null 2>&1
+if [[ -f "$wt/state/wazuh-api-pass-set" ]]; then pass "Erfolgreich gesetztes Passwort hinterlaesst Marker"
+else bad "Erfolgreich gesetztes Passwort hinterlaesst Marker"; fi
+# Zugangsdaten: aeltere Sicherung wird nicht ueberschrieben
+printf 'alt1\n' > "$wt/cred.txt"; CRED_INIT=no; save_cred "x" >/dev/null 2>&1
+printf 'alt2\n' >> "$wt/cred.txt"; CRED_INIT=no; save_cred "y" >/dev/null 2>&1
+if grep -rqs '^alt1' "$wt"/cred.txt.*; then pass "Zugangsdaten-Sicherungen bleiben erhalten"
+else bad "Zugangsdaten-Sicherungen bleiben erhalten"; fi
+unset -f curl systemctl sleep
+
+# --- Wazuh: Enrollment ohne Passwortpflicht ist kein Erfolg ----------------------
+printf '<auth>\n  <use_password>no</use_password>\n</auth>\n' > "$wt/ok.conf"
+printf '<auth>\n</auth>\n' > "$wt/kaputt.conf"
+ok_rc  "authd-Passwortpflicht wird gesetzt" env SUDO="" bash -c "source '$ROOT/install.sh'; enable_authd_password '$wt/ok.conf'"
+has    "ossec.conf: use_password yes" "$(cat "$wt/ok.conf")" '<use_password>yes</use_password>'
+bad_rc "Ohne use_password-Eintrag: Fehler statt Warnung" env SUDO="" bash -c "source '$ROOT/install.sh'; enable_authd_password '$wt/kaputt.conf'"
+rm -rf "$wt"
+
+# --- Passwoerter nicht in argv ---------------------------------------------------
+ea="$(cat "$ROOT/config/wazuh/enroll-agent.sh")"
+hasnt "enroll-agent.sh: Passwort nicht als 3. Argument" "$ea" 'PASS="${WAZUH_ENROLL_PASS:-${3:-}}"'
+hasnt "install.sh: Hinweis empfiehlt kein Passwort-Argument" "$(cat "$ROOT/install.sh")" '<GRUPPE> <PASSWORT>'
+has   "grafana-cli bekommt das Passwort per stdin" "$(cat "$ROOT/install.sh")" '--password-from-stdin'
+has   "Agent-Registrierung prueft die Verbindung zum Manager" "$ea" "status='connected'"
+
+# --- Keine oeffentlich bekannten Passwoerter --------------------------------------
+pre="$(cat "$ROOT/preseed/b3nsecu-preseed.cfg")"
+hook="$(cat "$ROOT/hooks-live/live-autologin.hook.chroot")"
+hasnt "Preseed enthaelt keinen festen Passwort-Hash" "$pre" 'password $6$'
+has   "Preseed hat Platzhalter fuer den Build-Hash" "$pre" '@B3NSECU_PASSWORD_HASH@'
+has   "ISO-Build erzeugt Passwort-Hash pro Build" "$bd" 'openssl passwd -6'
+has   "ISO-Build ersetzt den Platzhalter" "$bd" '@B3NSECU_PASSWORD_HASH@'
+hasnt "Live-Image: kein bekanntes root-Passwort" "$hook" 'root:b3nsecu'
+has   "Live-Image: root gesperrt" "$hook" 'passwd -l root'
+
 exit "$fail"

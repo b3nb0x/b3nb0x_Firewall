@@ -129,14 +129,16 @@ betroffene Dienst gestoppt und der Installer endet mit Fehler.
 - **ISO / Preseed:** Der Stack wird erst beim **ersten Boot** installiert
   (`b3nsecu-firstboot.service`, Log: `/var/log/b3nsecu-install.log`); bis dahin
   gibt es keine Credentials-Datei.
-- Das Standard-Passwort (`b3nsecu` / `b3nsecu`) ist öffentlich bekannt und gilt
-  **nur an der Konsole**; dort wird beim ersten Login ein neues erzwungen.
+- **Admin-Passwort (`b3nsecu`):** `build-distro.sh` erzeugt es pro Build zufällig
+  und legt es in `images/b3nsecu-<VERSION>-amd64.credentials` ab (nur root);
+  eigenes Passwort: `B3NSECU_PASSWORD_HASH="$(openssl passwd -6)" sudo -E ./build-distro.sh`.
+  Es gilt **nur an der Konsole**; dort wird beim ersten Login ein neues erzwungen.
   SSH-Passwort-Login und Root-Login per SSH sind abgeschaltet
   (`/etc/ssh/sshd_config.d/00-b3nsecu-preseed.conf`).
 - **SSH-Key:** an der Konsole anmelden und den Public-Key nach
   `~/.ssh/authorized_keys` legen.
-- **Live-System:** `user/live` (Autologin), `root/b3nsecu` (Wechsel beim ersten
-  Login erzwungen).
+- **Live-System:** `user` mit Autologin und sudo; root ist gesperrt. Der
+  Installer entfernt `user` beim Installieren.
 
 ## 🔑 Wazuh-Agent anbinden (Client)
 
@@ -153,7 +155,7 @@ schon installiert, wird die Gruppe nicht geändert.
 ## 🏗️ Eigene Distro bauen (optional)
 
 ```bash
-sudo apt install live-build debootstrap git
+sudo apt install live-build debootstrap git openssl gnupg curl
 sudo ./build-distro.sh
 # → images/b3nsecu-<VERSION>-amd64.iso
 ```
@@ -164,7 +166,7 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
 
 ## 🧪 Getestet
 
-- **v2.3.0 ist noch NICHT Ende-zu-Ende auf einem echten Debian-13-System
+- **v2.4.0 ist noch NICHT Ende-zu-Ende auf einem echten Debian-13-System
   verifiziert** (weder curl|bash noch ISO/Preseed).
 - Die CI prüft: Bash-Syntax, ShellCheck, TUI-Regressionstest, Argument-Tests
   und `tests/firewall-test.sh` (erzeugte nftables-Regelsätze mit `nft -c`,
@@ -173,7 +175,7 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
   `systemd-analyze verify`.
 - Frühere Versionen (bis v2.1.x) liefen auf Debian 13.7 in QEMU und Docker.
 
-## 📝 Änderungen in v2.3.0
+## 📝 Änderungen in v2.3.0 / v2.4.0
 
 - **Gateway:** SSH/Management (22, 1514, 1515, 3000, 55000) nur noch vom LAN-Interface, nicht mehr
   von jedem Interface außer WAN. **Verhaltensänderung:** Zugriff über weitere Interfaces (VPN, Gast)
@@ -189,3 +191,12 @@ Stack-Download beim ersten Boot braucht trotzdem Netz.
   statt „alles erlaubt“; Prometheus/node-exporter werden im Live-Image nicht mehr aktiviert; der
   Erststart nutzt das Build-Profil statt immer `full`; Build-Profil wird geprüft; keine
   liegengebliebene `siem.list.chroot`; Kopierfehler brechen den Build ab.
+- **Zugangsdaten:** kein Passwort-Hash mehr im Repo (Admin-Passwort pro ISO-Build), root im
+  Live-Image gesperrt; Grafana- und Enrollment-Passwörter nicht mehr in der Prozessliste
+  (`enroll-agent.sh` nimmt das Passwort nur noch per `WAZUH_ENROLL_PASS` oder Abfrage).
+- **Paketquellen:** Signaturschlüssel von Elastic, Wazuh, Grafana und Zeek-OBS werden nur mit
+  hinterlegtem Fingerprint übernommen (Installer, ISO-Build, Agent-Skript).
+- **Wazuh:** ein zweiter Installer-Lauf stoppt keinen Manager mehr, dessen API-Passwort schon
+  gesetzt ist (Marker `/var/lib/b3nsecu/wazuh-api-pass-set`); Zugangsdaten-Sicherungen tragen
+  einen Zeitstempel; ohne Enrollment-Passwortpflicht startet der Manager nicht; die
+  Agent-Registrierung gilt erst bei `status='connected'` als erfolgreich.

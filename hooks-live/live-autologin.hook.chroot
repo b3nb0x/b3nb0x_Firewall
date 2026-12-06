@@ -16,12 +16,9 @@ if ! id user >/dev/null 2>&1; then
 fi
 echo "user:live" | chpasswd
 
-# 2. Root-Passwort setzen (fuer Notfaelle)
-echo "root:b3nsecu" | chpasswd
-
-# Standard-Passwoerter sind oeffentlich (Repo) -> root: Wechsel beim ersten Login
-# erzwingen. Nicht fuer 'user': ein abgelaufenes Passwort blockiert den Autologin.
-chage -d 0 root
+# 2. root gesperrt: ein im Repo stehendes Passwort waere oeffentlich bekannt.
+#    Notfall-Zugang im Live-System: als 'user' (Autologin) per sudo.
+passwd -l root
 
 # 3. Getty-Autologin auf tty1 konfigurieren (systemd-Override)
 mkdir -p /etc/systemd/system/getty@tty1.service.d
@@ -40,4 +37,4 @@ EOF
 echo "user ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/live-user
 chmod 440 /etc/sudoers.d/live-user
 
-echo "[b3nsecu] Live-User konfiguriert: user/live (root: b3nsecu - Wechsel beim ersten Login)"
+echo "[b3nsecu] Live-User konfiguriert: user (Autologin, sudo), root gesperrt"

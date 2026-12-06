@@ -20,7 +20,7 @@ set -Eeuo pipefail
 # Repo-Schluessel/Configs muessen fuer apt (_apt) und Dienstnutzer lesbar sein; Geheimnisse setzen ihre Rechte selbst
 umask 022
 
-B3N_VERSION="2.3.0"
+B3N_VERSION="2.4.0"
 C_RED='\033[0;31m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'
 C_BLUE='\033[0;34m'; C_CYAN='\033[0;36m'; C_OFF='\033[0m'
 
@@ -318,10 +318,42 @@ gen_pass() {
 
 CRED_FILE="/root/b3nsecu-credentials.txt"
 CRED_INIT="no"
+B3N_STATE_DIR="${B3N_STATE_DIR:-/var/lib/b3nsecu}"   # Marker fuer Wiederholungslaeufe
+
+# Fingerprints der Paket-Signaturschluessel (Primaerschluessel). Elastic, Wazuh und
+# Grafana entsprechen den Herstellerangaben; Zeek-OBS: Stand 2026-12-06.
+FPR_ELASTIC="46095ACC8548582C1A2699A9D27D666CD88E42B4"
+FPR_WAZUH="0DCFCA5547B19D2A6099506096B3EE5F29111145"
+FPR_GRAFANA="B53AE77BADB630A683046005963FA27710458545"
+FPR_ZEEK_OBS="F9FA0223B56B116C363737EF5DA57BDD6DD785CA"
+
+# Schluessel laden, Fingerprint pruefen, erst dann als Keyring ablegen.
+# $1 = URL, $2 = erwarteter Fingerprint, $3 = Ziel (binaerer Keyring)
+fetch_repo_key() {
+    local url="$1" want="$2" dest="$3" tmp got
+    tmp="$(mktemp -d)"
+    if ! curl -fsSL "$url" -o "$tmp/key.asc"; then
+        rm -rf "$tmp"; die "Schluessel-Download fehlgeschlagen: $url"
+    fi
+    got="$(GNUPGHOME="$tmp" gpg --batch --show-keys --with-colons "$tmp/key.asc" 2>/dev/null \
+        | awk -F: '/^pub/{p=1;next} p&&/^fpr/{print $10; exit}')"
+    if [[ "$got" != "$want" ]]; then
+        rm -rf "$tmp"
+        die "Fingerprint passt nicht fuer ${url}: erwartet ${want}, erhalten ${got:-keiner}"
+    fi
+    GNUPGHOME="$tmp" gpg --batch --yes --dearmor -o "$tmp/key.gpg" "$tmp/key.asc"
+    $SUDO install -m 644 "$tmp/key.gpg" "$dest"
+    rm -rf "$tmp"
+}
+
 save_cred() {
-    # Erster Aufruf pro Lauf: alte Datei sichern, frisch (0600) beginnen
+    # Erster Aufruf pro Lauf: alte Datei sichern, frisch (0600) beginnen.
+    # Sicherungen tragen einen Zeitstempel - ein dritter Lauf ueberschreibt nichts.
     if [[ "$CRED_INIT" == "no" ]]; then
-        if $SUDO test -e "$CRED_FILE"; then $SUDO mv -f "$CRED_FILE" "${CRED_FILE}.bak"; fi
+        if $SUDO test -e "$CRED_FILE"; then
+            $SUDO cp -p "$CRED_FILE" "${CRED_FILE}.$(date +%Y%m%d-%H%M%S-%N).bak"
+            $SUDO mv -f "$CRED_FILE" "${CRED_FILE}.bak"
+        fi
         $SUDO install -m 600 /dev/null "$CRED_FILE"
         printf '# b3nsecu Zugangsdaten - Lauf vom %s\n' "$(date '+%F %T')" | $SUDO tee -a "$CRED_FILE" >/dev/null
         CRED_INIT="yes"
@@ -348,8 +380,8 @@ setup_repos() {
     # Elastic Stack 8.x
     if has_component "siem"; then
         log "Fuege Elastic-Repository hinzu..."
-        curl -fsSL https://artifacts.elastic.co/GPG-KEY-elasticsearch \
-            | $SUDO gpg --batch --yes --dearmor -o /usr/share/keyrings/elasticsearch-keyring.gpg
+        fetch_repo_key https://artifacts.elastic.co/GPG-KEY-elasticsearch "$FPR_ELASTIC" \
+            /usr/share/keyrings/elasticsearch-keyring.gpg
         echo "deb [signed-by=/usr/share/keyrings/elasticsearch-keyring.gpg] https://artifacts.elastic.co/packages/8.x/apt stable main" \
             | $SUDO tee /etc/apt/sources.list.d/elastic-8.x.list >/dev/null
     fi
@@ -357,8 +389,8 @@ setup_repos() {
     # Wazuh 4.x
     if has_component "edr"; then
         log "Fuege Wazuh-Repository hinzu..."
-        curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH \
-            | $SUDO gpg --batch --yes --dearmor -o /usr/share/keyrings/wazuh-keyring.gpg
+        fetch_repo_key https://packages.wazuh.com/key/GPG-KEY-WAZUH "$FPR_WAZUH" \
+            /usr/share/keyrings/wazuh-keyring.gpg
         echo "deb [signed-by=/usr/share/keyrings/wazuh-keyring.gpg] https://packages.wazuh.com/4.x/apt/ stable main" \
             | $SUDO tee /etc/apt/sources.list.d/wazuh.list >/dev/null
     fi
@@ -367,8 +399,7 @@ setup_repos() {
     if has_component "monitor"; then
         log "Fuege Grafana-Repository hinzu..."
         $SUDO mkdir -p /etc/apt/keyrings
-        curl -fsSL https://apt.grafana.com/gpg.key \
-            | $SUDO gpg --batch --yes --dearmor -o /etc/apt/keyrings/grafana.gpg
+        fetch_repo_key https://apt.grafana.com/gpg.key "$FPR_GRAFANA" /etc/apt/keyrings/grafana.gpg
         echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" \
             | $SUDO tee /etc/apt/sources.list.d/grafana.list >/dev/null
     fi
@@ -376,8 +407,8 @@ setup_repos() {
     # Zeek (OBS - nicht in Debian main)
     if has_component "firewall" || has_component "sensor"; then
         log "Fuege Zeek-OBS-Repository hinzu..."
-        curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/Debian_13/Release.key" \
-            | $SUDO gpg --batch --yes --dearmor -o /usr/share/keyrings/zeek-obs-keyring.gpg
+        fetch_repo_key "https://download.opensuse.org/repositories/security:/zeek/Debian_13/Release.key" \
+            "$FPR_ZEEK_OBS" /usr/share/keyrings/zeek-obs-keyring.gpg
         echo "deb [signed-by=/usr/share/keyrings/zeek-obs-keyring.gpg] https://download.opensuse.org/repositories/security:/zeek/Debian_13/ /" \
             | $SUDO tee /etc/apt/sources.list.d/zeek-obs.list >/dev/null
     fi
@@ -864,10 +895,14 @@ task_edr() {
         $SUDO install -m 640 -o root -g wazuh /dev/null /var/ossec/etc/authd.pass
         printf '%s\n' "$authd_pass" | $SUDO tee /var/ossec/etc/authd.pass >/dev/null
     fi
-    $SUDO sed -i 's|<use_password>no</use_password>|<use_password>yes</use_password>|' "$conf"
-    $SUDO grep -q '<use_password>yes</use_password>' "$conf" \
-        || warn "WAZUH: <use_password>yes</use_password> fehlt in ${conf} - Agent-Enrollment ist OHNE Passwort offen!"
-    save_cred "Wazuh Agent-Enrollment: ${authd_pass}  (enroll-agent.sh <IP> <GRUPPE> <PASSWORT>)"
+    if ! enable_authd_password "$conf"; then
+        # offenes Enrollment: jeder im LAN koennte Agenten anmelden -> kein "fertig"
+        warn "WAZUH: <use_password>yes</use_password> nicht setzbar in ${conf} - Agent-Enrollment waere OHNE Passwort offen, Manager wird nicht gestartet!"
+        INCOMPLETE+=" wazuh-manager(enrollment-ohne-passwort)"
+        $SUDO systemctl disable --now wazuh-manager >/dev/null 2>&1 || true
+        return 0
+    fi
+    save_cred "Wazuh Agent-Enrollment: ${authd_pass}  (WAZUH_ENROLL_PASS=... enroll-agent.sh <IP> <GRUPPE>)"
 
     if [[ ! -d /run/systemd/system ]]; then
         warn "WAZUH: systemd nicht aktiv - Manager NICHT gestartet, API-Login wazuh/wazuh unveraendert, Gruppe linux-agents fehlt. Installer auf dem gebooteten System erneut ausfuehren!"
@@ -884,6 +919,14 @@ task_edr() {
     set_wazuh_api_pass
 
     ok "Wazuh Manager gestartet: API https://$(hostname -I | awk '{print $1}'):55000"
+}
+
+# authd: Agent-Registrierung nur mit Passwort. Rueckgabe != 0, wenn ossec.conf
+# danach nicht nachweislich <use_password>yes</use_password> enthaelt.
+enable_authd_password() {
+    local conf="$1"
+    $SUDO sed -i 's|<use_password>no</use_password>|<use_password>yes</use_password>|' "$conf"
+    $SUDO grep -q '<use_password>yes</use_password>' "$conf"
 }
 
 # Wazuh-API: Standard-Logins wazuh/wazuh-wui (ID 1/2) auf Zufallspasswort setzen
@@ -925,6 +968,10 @@ set_wazuh_api_pass() {
         old="$($SUDO grep -s -m1 '^Wazuh-API ' "${CRED_FILE}.bak" || true)"
         if [[ -n "$old" ]]; then
             save_cred "${old%%  \[aus frueherem Lauf*}  [aus frueherem Lauf, ungeprueft]"
+        fi
+        # Marker statt Zugangsdatei: die darf der Nutzer loeschen (so rät die Zusammenfassung)
+        if $SUDO test -e "${B3N_STATE_DIR}/wazuh-api-pass-set"; then
+            warn "WAZUH-API: Passwort wurde bei einem frueheren Lauf gesetzt - Manager laeuft weiter."
         else
             # Erstinstallation: lieber kein Wazuh als eines mit oeffentlichem Admin-Login
             $SUDO systemctl disable --now wazuh-manager || true
@@ -933,6 +980,8 @@ set_wazuh_api_pass() {
         return 0
     fi
     save_cred "Wazuh-API            : wazuh / ${pw}  (auch wazuh-wui)"
+    $SUDO mkdir -p "$B3N_STATE_DIR"
+    $SUDO touch "${B3N_STATE_DIR}/wazuh-api-pass-set"
     ok "Wazuh-API-Passwort gesetzt und verifiziert."
 }
 
@@ -1091,9 +1140,10 @@ EOF
     graf_pass="$(gen_pass)"
     # Ohne paths.data schreibt grafana-cli in /usr/share/grafana/data statt in die DB des Dienstes.
     # Danach per Login gegenpruefen: grafana-cli meldet auch bei falscher DB Erfolg.
-    if [[ "$up" == "yes" ]] && cli_out="$($SUDO grafana-cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
+    # Passwort per stdin (--password-from-stdin), nicht in argv (ps/Prozessliste)
+    if [[ "$up" == "yes" ]] && cli_out="$(printf '%s\n' "$graf_pass" | $SUDO grafana-cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
             --configOverrides cfg:default.paths.data=/var/lib/grafana \
-            admin reset-admin-password "$graf_pass" 2>&1)" \
+            admin reset-admin-password --password-from-stdin 2>&1)" \
         && { cli_out="neues Passwort greift nicht"
              printf 'user = "admin:%s"\n' "$graf_pass" | curl -fs -o /dev/null -K - http://127.0.0.1:3000/api/org; }; then
         save_cred "Grafana              : admin / ${graf_pass}"

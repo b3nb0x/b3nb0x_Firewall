@@ -6,8 +6,9 @@
 # Nutzung:
 #   sudo WAZUH_ENROLL_PASS='...' ./enroll-agent.sh <MANAGER-IP> [GRUPPE]
 #   sudo ./enroll-agent.sh 192.168.1.10 linux-agents     # fragt das Passwort ab
-#   (Passwort: /root/b3nsecu-credentials.txt auf dem Manager. Reihenfolge:
-#    ENV WAZUH_ENROLL_PASS, sonst 3. Argument, sonst Abfrage am Terminal.)
+#   (Passwort: /root/b3nsecu-credentials.txt auf dem Manager. Nur per ENV
+#    WAZUH_ENROLL_PASS oder Abfrage am Terminal - nie als Argument, sonst steht
+#    es in der Prozessliste und der Shell-History.)
 #===============================================================================
 set -euo pipefail
 
@@ -16,10 +17,14 @@ warn() { echo -e "\033[0;33m[WARN ]\033[0m $*" >&2; }
 ok()  { echo -e "\033[0;32m[ OK  ]\033[0m $*"; }
 die() { echo -e "\033[0;31m[FEHLER]\033[0m $*" >&2; exit 1; }
 
-USAGE="Nutzung: [WAZUH_ENROLL_PASS=...] $0 <MANAGER-IP> [GRUPPE] [ENROLLMENT-PASSWORT]"
+USAGE="Nutzung: [WAZUH_ENROLL_PASS=...] $0 <MANAGER-IP> [GRUPPE]"
 MANAGER="${1:?$USAGE}"
 GROUP="${2:-linux-agents}"
-PASS="${WAZUH_ENROLL_PASS:-${3:-}}"
+[[ $# -le 2 ]] || die "Passwort nicht als Argument uebergeben (Prozessliste/History). $USAGE"
+PASS="${WAZUH_ENROLL_PASS:-}"
+
+# Paket-Signaturschluessel Wazuh (Herstellerangabe) - vor der Nutzung pruefen
+FPR_WAZUH="0DCFCA5547B19D2A6099506096B3EE5F29111145"
 
 [[ $EUID -eq 0 ]] || die "Bitte als root ausfuehren"
 # Werte landen per sed in ossec.conf -> nur unkritische Zeichen zulassen
@@ -34,8 +39,14 @@ fi
 #--- Wazuh-Repo einrichten ------------------------------------------------------
 log "Richte Wazuh-Repository ein..."
 if [[ ! -f /usr/share/keyrings/wazuh-keyring.gpg ]]; then
-    curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH \
-        | gpg --batch --yes --dearmor -o /usr/share/keyrings/wazuh-keyring.gpg
+    ktmp="$(mktemp -d)"
+    curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH -o "$ktmp/key.asc"
+    kfpr="$(GNUPGHOME="$ktmp" gpg --batch --show-keys --with-colons "$ktmp/key.asc" 2>/dev/null \
+        | awk -F: '/^pub/{p=1;next} p&&/^fpr/{print $10; exit}')"
+    [[ "$kfpr" == "$FPR_WAZUH" ]] \
+        || { rm -rf "$ktmp"; die "Wazuh-Schluessel: Fingerprint ${kfpr:-?} statt ${FPR_WAZUH}"; }
+    GNUPGHOME="$ktmp" gpg --batch --yes --dearmor -o /usr/share/keyrings/wazuh-keyring.gpg "$ktmp/key.asc"
+    rm -rf "$ktmp"
 fi
 echo "deb [signed-by=/usr/share/keyrings/wazuh-keyring.gpg] https://packages.wazuh.com/4.x/apt/ stable main" \
     > /etc/apt/sources.list.d/wazuh.list
@@ -70,14 +81,18 @@ else
     /var/ossec/bin/wazuh-control start
 fi
 
-#--- Registrierung pruefen: der Agent traegt seinen Schluessel in client.keys ein ---
-log "Warte auf Registrierung (max. 30 s)..."
-for _ in {1..30}; do
-    [[ -s /var/ossec/etc/client.keys ]] && break
+#--- Registrierung pruefen ------------------------------------------------------
+# Eine nicht leere client.keys reicht nicht: war der Agent schon registriert,
+# steht dort ein alter Schluessel - auch bei falschem Manager/Passwort. Erst
+# status='connected' im Agent-Status zeigt, dass der Manager ihn angenommen hat.
+STATE=/var/ossec/var/run/wazuh-agentd.state
+log "Warte auf Verbindung zum Manager (max. 60 s)..."
+for _ in {1..60}; do
+    [[ -s /var/ossec/etc/client.keys ]] && grep -qs "^status='connected'" "$STATE" && break
     sleep 1
 done
-[[ -s /var/ossec/etc/client.keys ]] \
-    || die "Agent nicht registriert (Passwort falsch? Port 1515 am Manager erreichbar? Gruppe '${GROUP}' vorhanden?). Details: /var/ossec/logs/ossec.log"
+[[ -s /var/ossec/etc/client.keys ]] && grep -qs "^status='connected'" "$STATE" \
+    || die "Agent nicht mit ${MANAGER} verbunden (Passwort falsch? Ports 1514/1515 am Manager erreichbar? Gruppe '${GROUP}' vorhanden?). Details: /var/ossec/logs/ossec.log, ${STATE}"
 
-ok "Wazuh-Agent installiert und am Manager ${MANAGER} registriert."
+ok "Wazuh-Agent installiert und mit dem Manager ${MANAGER} verbunden."
 log "Pruefe auf dem Manager: /var/ossec/bin/agent_control -l"
