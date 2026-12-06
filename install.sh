@@ -17,6 +17,8 @@
 #    - Erweiterte Paketauswahl (Diagnose, Security, Tools)
 #===============================================================================
 set -Eeuo pipefail
+# Repo-Schluessel/Configs muessen fuer apt (_apt) und Dienstnutzer lesbar sein; Geheimnisse setzen ihre Rechte selbst
+umask 022
 
 B3N_VERSION="2.2.0"
 C_RED='\033[0;31m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'
@@ -389,7 +391,7 @@ install_base() {
     apt_get install -y -qq \
         curl wget git vim tmux rsync jq tree unzip \
         htop ncdu lsof strace sysstat \
-        tcpdump nmap mtr traceroute dnsutils net-tools ethtool \
+        tcpdump nmap mtr-tiny traceroute dnsutils net-tools ethtool \
         chrony unattended-upgrades
     ok "Basis-Pakete installiert."
 }
@@ -503,7 +505,7 @@ ${src_rules}
         ip6 nexthdr icmpv6 accept
         ip6 saddr fe80::/10 udp dport 546 accept
 
-        limit rate 5/second log prefix "nft-drop-input: " level warning
+        limit rate 5/second log prefix "nft-drop-input: " level warn
     }
 
     chain forward {
@@ -552,7 +554,8 @@ task_firewall() {
     local mode="${1:-firewall}"   # nur fuer Meldungen; IPS vs. IDS entscheidet GATEWAY
     log "Installiere ${mode}-Stack: Suricata + Zeek..."
 
-    apt_get install -y -qq suricata zeek
+    # suricata-update ist nur "Recommends" - fehlt ohne Recommends (z.B. ISO-Installation)
+    apt_get install -y -qq suricata suricata-update zeek
 
     # --- Suricata: Regeln laden (ohne Regeln erkennt Suricata nichts) ----------
     # ET-Regeln sind "alert"; nur diese konservativen Gruppen werden im IPS zu "drop".
@@ -998,8 +1001,13 @@ EOF
         sleep 2
     done
     graf_pass="$(gen_pass)"
+    # Ohne paths.data schreibt grafana-cli in /usr/share/grafana/data statt in die DB des Dienstes.
+    # Danach per Login gegenpruefen: grafana-cli meldet auch bei falscher DB Erfolg.
     if [[ "$up" == "yes" ]] && cli_out="$($SUDO grafana-cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
-            admin reset-admin-password "$graf_pass" 2>&1)"; then
+            --configOverrides cfg:default.paths.data=/var/lib/grafana \
+            admin reset-admin-password "$graf_pass" 2>&1)" \
+        && { cli_out="neues Passwort greift nicht"
+             printf 'user = "admin:%s"\n' "$graf_pass" | curl -fs -o /dev/null -K - http://127.0.0.1:3000/api/org; }; then
         save_cred "Grafana              : admin / ${graf_pass}"
     else
         warn "GRAFANA: Passwort nicht gesetzt (${cli_out:-Grafana antwortet nicht auf :3000}) - Grafana wird gestoppt (sonst Login admin/admin)."
@@ -1024,6 +1032,8 @@ task_harden() {
         # Ohne hinterlegten Key wuerde "PasswordAuthentication no" aussperren
         if $SUDO sh -c 'grep -qsE "^[^#[:space:]]" /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys'; then
             pwauth="PasswordAuthentication no"
+        elif $SUDO sshd -T 2>/dev/null | grep -qx 'passwordauthentication no'; then
+            log "SSH-Passwort-Login ist bereits deaktiviert (z.B. ISO-Preseed) - Key nach ~/.ssh/authorized_keys legen."
         else
             warn "Kein SSH-Key gefunden - Passwort-Login bleibt aktiv (sonst Aussperrung)."
         fi

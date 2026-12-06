@@ -137,7 +137,8 @@ EOF
     cp -r "${SCRIPT_DIR}/config" config/includes.binary/b3nsecu/ 2>/dev/null || true
     cp "${SCRIPT_DIR}/install.sh" config/includes.binary/b3nsecu/ 2>/dev/null || true
     # Firstboot-Unit: der late_command des Preseeds kopiert sie nach /etc/systemd/system
-    cp "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.service" config/includes.binary/b3nsecu/
+    cp "${SCRIPT_DIR}/preseed/b3nsecu-firstboot.service" "${SCRIPT_DIR}/preseed/b3nsecu-late.sh" \
+       config/includes.binary/b3nsecu/
 
     # Hook: User + Auto-Login (Fix fuer "Authentication failure" beim Boot)
     if [[ -f "${SCRIPT_DIR}/hooks-live/live-autologin.hook.chroot" ]]; then
